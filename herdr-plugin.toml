@@ -1,0 +1,34 @@
+id = "local.artifact-pane"
+name = "Artifact Pane"
+version = "0.1.0"
+min_herdr_version = "0.7.0"
+description = "Open agent-generated markdown artifacts in a right split pane with live reload and history"
+platforms = ["linux", "macos", "windows"]
+
+[[events]]
+on = "pane.agent_detected"
+command = ["node", "src/hook.mjs"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["node", "src/hook.mjs"]
+
+[[events]]
+on = "pane.closed"
+command = ["node", "src/hook.mjs"]
+
+[[events]]
+on = "tab.closed"
+command = ["node", "src/hook.mjs"]
+
+[[panes]]
+id = "viewer"
+title = "Artifact Viewer"
+placement = "split"
+command = ["node", "src/viewer.mjs"]
+
+[[actions]]
+id = "open-latest"
+title = "Open latest artifact"
+contexts = ["workspace", "pane"]
+command = ["node", "src/hook.mjs", "--open-latest"]
