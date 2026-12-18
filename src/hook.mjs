@@ -13,6 +13,7 @@ import { scanArtifacts } from "./scanner.mjs";
 import {
   addWatchedRoot,
   loadState,
+  normalizePathKey,
   removeViewerPaneByPaneId,
   removeViewerPaneByTabId,
   saveState,
@@ -52,8 +53,9 @@ export async function handleHook(options = {}) {
       const state = loadState({ stateDir, env });
 
       if (eventName === "pane.closed") {
-        const closedPaneId =
+        const rawClosedPaneId =
           event?.data?.pane_id ?? event?.pane_id ?? context?.focused_pane_id ?? null;
+        const closedPaneId = rawClosedPaneId != null ? String(rawClosedPaneId) : null;
         const removed = removeViewerPaneByPaneId(state, closedPaneId);
         if (removed) {
           saveState(state, { stateDir, env });
@@ -62,7 +64,8 @@ export async function handleHook(options = {}) {
       }
 
       if (eventName === "tab.closed") {
-        const closedTabId = event?.data?.tab_id ?? event?.tab_id ?? context?.tab_id ?? null;
+        const rawClosedTabId = event?.data?.tab_id ?? event?.tab_id ?? context?.tab_id ?? null;
+        const closedTabId = rawClosedTabId != null ? String(rawClosedTabId) : null;
         const removed = removeViewerPaneByTabId(state, closedTabId);
         if (removed) {
           saveState(state, { stateDir, env });
@@ -70,8 +73,9 @@ export async function handleHook(options = {}) {
         return { action: "tab.closed", removed, tabId: closedTabId };
       }
 
-      const sourcePaneId =
+      const rawSourcePaneId =
         event?.data?.pane_id ?? event?.pane_id ?? context?.focused_pane_id ?? null;
+      const sourcePaneId = rawSourcePaneId != null ? String(rawSourcePaneId) : null;
       const tabId = String(
         event?.data?.tab_id ?? event?.tab_id ?? context?.tab_id ?? "default",
       );
@@ -148,7 +152,8 @@ export async function handleHook(options = {}) {
 }
 
 const isMain =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  Boolean(process.argv[1]) &&
+  normalizePathKey(process.argv[1]) === normalizePathKey(fileURLToPath(import.meta.url));
 
 if (isMain) {
   handleHook().catch((err) => {

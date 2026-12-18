@@ -280,7 +280,9 @@ function parseCliArgs(argv) {
 
 const isDirectRun =
   Boolean(process.argv[1]) &&
-  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+  (process.platform === 'win32'
+    ? import.meta.url.toLowerCase() === pathToFileURL(resolve(process.argv[1])).href.toLowerCase()
+    : import.meta.url === pathToFileURL(resolve(process.argv[1])).href);
 
 if (isDirectRun) {
   try {

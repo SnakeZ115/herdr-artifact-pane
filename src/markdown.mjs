@@ -31,7 +31,7 @@ function splitAnsiTokens(text) {
 }
 
 export function wrapAnsiLine(line, maxWidth, continuationPrefix = "") {
-  const width = Math.max(10, maxWidth);
+  const width = Math.max(4, maxWidth);
   if (visibleLength(line) <= width) {
     return [line];
   }

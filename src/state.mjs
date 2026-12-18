@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 const DEFAULT_LOCK_TIMEOUT_MS = 3000;
-const DEFAULT_STALE_LOCK_MS = 10000;
+const DEFAULT_STALE_LOCK_MS = 25000;
 const RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 
 function sleep(ms) {
@@ -154,6 +154,7 @@ export async function withStateLock(fn, options = {}) {
   fs.mkdirSync(stateDir, { recursive: true });
 
   const deadline = Date.now() + timeoutMs;
+  const lockToken = crypto.randomBytes(8).toString("hex");
   let delayMs = 15;
   let acquired = false;
 
@@ -161,7 +162,10 @@ export async function withStateLock(fn, options = {}) {
     try {
       const fd = fs.openSync(lockPath, "wx");
       try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() }),
+        );
       } finally {
         fs.closeSync(fd);
       }
@@ -202,9 +206,12 @@ export async function withStateLock(fn, options = {}) {
     return await fn();
   } finally {
     try {
-      fs.unlinkSync(lockPath);
+      const current = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      if (current?.token === lockToken) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {
-      // Lock file already removed.
+      // Lock file already removed or owned by another process.
     }
   }
 }

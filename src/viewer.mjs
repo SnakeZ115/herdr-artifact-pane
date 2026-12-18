@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.mjs";
 import { renderMarkdown, visibleLength } from "./markdown.mjs";
 import { scanArtifacts } from "./scanner.mjs";
@@ -32,8 +33,17 @@ function shortenPath(filePath) {
   if (!filePath) return "";
   const home = os.homedir();
   let display = filePath;
-  if (home && display.toLowerCase().startsWith(home.toLowerCase())) {
-    display = `~${display.slice(home.length)}`;
+  if (home) {
+    const normalizedHome = home.replace(/[\\/]+$/, "");
+    const lowerDisplay = display.toLowerCase();
+    const lowerHome = normalizedHome.toLowerCase();
+    if (
+      lowerDisplay === lowerHome ||
+      lowerDisplay.startsWith(`${lowerHome}/`) ||
+      lowerDisplay.startsWith(`${lowerHome}\\`)
+    ) {
+      display = `~${display.slice(normalizedHome.length)}`;
+    }
   }
   const parts = display.split(/[\\/]/);
   if (parts.length > 4) {
@@ -319,8 +329,9 @@ function createViewer() {
     try {
       const scanChanged = await withStateLock(async () => {
         const latestState = loadState();
+        const seededBefore = latestState.seededRoots.length;
         const result = scanArtifacts(latestState, config);
-        if (result.changed) {
+        if (result.changed || latestState.seededRoots.length !== seededBefore) {
           saveState(latestState);
         }
         return result.changed;
@@ -353,7 +364,14 @@ function createViewer() {
         }, 120);
       });
       stateWatcher.on("error", () => {
-        // Ignore watcher errors; pollTimer continues working.
+        if (stateWatcher) {
+          try {
+            stateWatcher.close();
+          } catch {
+            // Ignore close errors.
+          }
+          stateWatcher = null;
+        }
       });
     } catch {
       // Fallback to pollTimer if fs.watch fails on stateDir.
@@ -504,7 +522,11 @@ function createViewer() {
       }
     }
     process.stdin.pause();
-    process.stdout.write(`${SHOW_CURSOR}${LEAVE_ALT_SCREEN}`);
+    try {
+      process.stdout.write(`${SHOW_CURSOR}${LEAVE_ALT_SCREEN}`);
+    } catch {
+      // Ignore EPIPE or closed stdout stream during shutdown.
+    }
   }
 
   function start() {
@@ -529,6 +551,10 @@ function createViewer() {
       cleanup();
       process.exit(0);
     });
+    process.on("SIGHUP", () => {
+      cleanup();
+      process.exit(0);
+    });
     process.on("exit", cleanup);
     process.on("uncaughtException", (err) => {
       cleanup();
@@ -547,4 +573,10 @@ function createViewer() {
   return { start, cleanup };
 }
 
-createViewer().start();
+const isMain =
+  Boolean(process.argv[1]) &&
+  normalizePathKey(process.argv[1]) === normalizePathKey(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  createViewer().start();
+}
