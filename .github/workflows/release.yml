@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump type'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Automated SemVer Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Guard against release loops
+        id: guard
+        shell: bash
+        run: |
+          subject="$(git log -1 --pretty=%s)"
+          echo "HEAD subject: ${subject}"
+          if [[ "${subject}" == chore\(release\):* || "${subject}" == *"[skip ci]"* ]]; then
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+            echo "Skipping release workflow for commit: ${subject}"
+          else
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Setup Node.js
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Run test suite
+        if: steps.guard.outputs.skip != 'true'
+        run: node --test tests/*.test.mjs
+
+      - name: Bump version
+        id: bump
+        if: steps.guard.outputs.skip != 'true'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_BUMP}" && "${INPUT_BUMP}" != "auto" ]]; then
+            node scripts/bump-version.mjs --bump "${INPUT_BUMP}"
+          else
+            node scripts/bump-version.mjs
+          fi
+
+      - name: Commit, tag, and push release
+        if: steps.guard.outputs.skip != 'true' && steps.bump.outputs.skipped != 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git diff --quiet -- herdr-plugin.toml package.json; then
+            git add herdr-plugin.toml package.json
+            git commit -m "chore(release): ${TAG} [skip ci]"
+            git push origin HEAD:main
+          else
+            echo "No version file changes to commit for ${TAG} (initial release)."
+          fi
+
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "${TAG}"
+
+      - name: Create GitHub Release
+        if: steps.guard.outputs.skip != 'true' && steps.bump.outputs.skipped != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: gh release create "${TAG}" --title "${TAG}" --generate-notes
