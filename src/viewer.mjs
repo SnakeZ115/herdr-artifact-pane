@@ -147,6 +147,10 @@ function createViewer() {
   }
 
   function closeFileWatcher() {
+    if (fileDebounceTimer) {
+      clearTimeout(fileDebounceTimer);
+      fileDebounceTimer = null;
+    }
     if (fileWatcher) {
       try {
         fileWatcher.close();
@@ -178,7 +182,7 @@ function createViewer() {
         if (fileDebounceTimer) clearTimeout(fileDebounceTimer);
         fileDebounceTimer = setTimeout(() => {
           fileDebounceTimer = null;
-          if (cleanedUp) return;
+          if (cleanedUp || watchedFilePath !== filePath) return;
           if (eventType === "rename") {
             // Re-attach watcher when editors/agents replace the file atomically.
             closeFileWatcher();
@@ -390,8 +394,9 @@ function createViewer() {
         });
         if (result.changed || latestSession.seededRoots.length !== seededBefore) {
           saveState(latestState);
+          return true;
         }
-        return result.changed;
+        return false;
       });
       if (scanChanged && !cleanedUp) {
         reloadFromState();

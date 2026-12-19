@@ -80,7 +80,11 @@ export async function handleHook(options = {}) {
         event?.data?.pane_id ?? event?.pane_id ?? context?.focused_pane_id ?? null;
       const sourcePaneId = rawSourcePaneId != null ? String(rawSourcePaneId) : null;
 
-      if (!isManualAction && sourcePaneId && findViewerPaneIds(state).includes(sourcePaneId)) {
+      if (sourcePaneId && findViewerPaneIds(state).includes(sourcePaneId)) {
+        if (isManualAction) {
+          cli.focusPane(sourcePaneId, { env });
+          return { action: "focused_existing", paneId: sourcePaneId };
+        }
         return { action: "ignored_viewer_pane", paneId: sourcePaneId };
       }
 
@@ -116,17 +120,19 @@ export async function handleHook(options = {}) {
         tabId,
       });
 
-      const candidateRoots = [
-        paneInfo?.cwd,
-        context?.focused_pane_cwd,
-        context?.worktree?.path,
-        context?.workspace_cwd,
-        event?.data?.cwd,
-      ];
-      for (const root of candidateRoots) {
-        if (isExistingDirectory(root)) {
-          addSessionRoot(session, root, { platform: options.platform });
-        }
+      const primaryRoots = [paneInfo?.cwd, event?.data?.cwd].filter(isExistingDirectory);
+      const focusedPaneId =
+        context?.focused_pane_id != null ? String(context.focused_pane_id) : null;
+      const isFocusedSource = !sourcePaneId || !focusedPaneId || sourcePaneId === focusedPaneId;
+      const contextRoots =
+        isFocusedSource || primaryRoots.length === 0
+          ? [context?.focused_pane_cwd, context?.worktree?.path, context?.workspace_cwd].filter(
+              isExistingDirectory,
+            )
+          : [];
+
+      for (const root of [...primaryRoots, ...contextRoots]) {
+        addSessionRoot(session, root, { platform: options.platform });
       }
 
       const scanResult = scanArtifacts(session, config, {
@@ -138,8 +144,6 @@ export async function handleHook(options = {}) {
         state,
       });
 
-      pruneStaleSessions(state);
-
       const shouldOpen = isManualAction || scanResult.changed;
       if (shouldOpen) {
         const existingViewerPaneId = session.viewerPaneId;
@@ -149,6 +153,7 @@ export async function handleHook(options = {}) {
             if (isManualAction) {
               cli.focusPane(existingViewerPaneId, { env });
             }
+            pruneStaleSessions(state, undefined, [sessionKey]);
             saveState(state, { stateDir, env });
             return {
               action: isManualAction ? "focused_existing" : "reused_existing",
@@ -170,6 +175,7 @@ export async function handleHook(options = {}) {
         });
         session.viewerPaneId = opened.paneId;
         session.tabId = opened.tabId || tabId;
+        pruneStaleSessions(state, undefined, [sessionKey]);
         saveState(state, { stateDir, env });
 
         return {
@@ -181,6 +187,7 @@ export async function handleHook(options = {}) {
         };
       }
 
+      pruneStaleSessions(state, undefined, [sessionKey]);
       saveState(state, { stateDir, env });
       return { action: "scanned", sessionKey, scanResult };
     },

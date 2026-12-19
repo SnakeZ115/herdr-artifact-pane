@@ -406,15 +406,20 @@ export function clearViewerPaneByTabId(state, tabId) {
   return cleared;
 }
 
-export function pruneStaleSessions(state, maxSessions = DEFAULT_MAX_SESSIONS) {
+export function pruneStaleSessions(
+  state,
+  maxSessions = DEFAULT_MAX_SESSIONS,
+  protectedKeys = [],
+) {
   const entries = Object.entries(state.sessions ?? {});
   if (entries.length <= maxSessions) {
     return false;
   }
 
-  const active = entries.filter(([, s]) => Boolean(s?.viewerPaneId));
+  const protectedSet = new Set(protectedKeys.filter(Boolean).map(String));
+  const active = entries.filter(([k, s]) => Boolean(s?.viewerPaneId) || protectedSet.has(k));
   const inactive = entries
-    .filter(([, s]) => !s?.viewerPaneId)
+    .filter(([k, s]) => !s?.viewerPaneId && !protectedSet.has(k))
     .sort(([, a], [, b]) => {
       const aTime = Date.parse(a?.updatedAt || "") || 0;
       const bTime = Date.parse(b?.updatedAt || "") || 0;

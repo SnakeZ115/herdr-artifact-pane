@@ -9,7 +9,16 @@ import {
 } from "./state.mjs";
 
 const TITLE_READ_BYTES = 4096;
-const SAFE_SESSION_ID_REGEX = /^[a-zA-Z0-9._-]+$/;
+const SAFE_SESSION_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+
+function isValidSessionId(id) {
+  return (
+    typeof id === "string" &&
+    id.length > 0 &&
+    SAFE_SESSION_ID_REGEX.test(id) &&
+    !id.includes("..")
+  );
+}
 
 function escapeRegExp(str) {
   return str.replace(/[.+^${}()|[\]\\]/g, "\\$&");
@@ -86,7 +95,10 @@ export function scopeGlobalPatternForSession(pattern, session) {
     if (agent && agent !== "agy" && agent !== "gemini") {
       return null;
     }
-    if (agentSessionId && SAFE_SESSION_ID_REGEX.test(agentSessionId)) {
+    if (agentSessionId) {
+      if (!isValidSessionId(agentSessionId)) {
+        return null;
+      }
       return normalized.replace("/brain/**/", `/brain/${agentSessionId}/`);
     }
   }
