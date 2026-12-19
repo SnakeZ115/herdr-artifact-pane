@@ -2,9 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expandHomePath } from "./config.mjs";
-import { normalizePathKey, upsertHistoryEntry } from "./state.mjs";
+import {
+  normalizePathKey,
+  upsertGlobalHistoryEntry,
+  upsertSessionHistoryEntry,
+} from "./state.mjs";
 
 const TITLE_READ_BYTES = 4096;
+const SAFE_SESSION_ID_REGEX = /^[a-zA-Z0-9._-]+$/;
 
 function escapeRegExp(str) {
   return str.replace(/[.+^${}()|[\]\\]/g, "\\$&");
@@ -70,6 +75,29 @@ function splitGlobalPattern(pattern, homeDir) {
 
   const relativePattern = segments.slice(wildcardIndex).join("/");
   return { baseDir, relativePattern };
+}
+
+export function scopeGlobalPatternForSession(pattern, session) {
+  const normalized = String(pattern).replace(/\\/g, "/");
+  const agent = session?.agent ? String(session.agent).toLowerCase() : null;
+  const agentSessionId = session?.agentSessionId ? String(session.agentSessionId).trim() : null;
+
+  if (normalized.includes(".gemini/antigravity-cli/brain/")) {
+    if (agent && agent !== "agy" && agent !== "gemini") {
+      return null;
+    }
+    if (agentSessionId && SAFE_SESSION_ID_REGEX.test(agentSessionId)) {
+      return normalized.replace("/brain/**/", `/brain/${agentSessionId}/`);
+    }
+  }
+
+  if (normalized.includes(".claude/plans/")) {
+    if (agent && agent !== "claude") {
+      return null;
+    }
+  }
+
+  return pattern;
 }
 
 export function extractMarkdownTitle(filePath) {
@@ -163,7 +191,7 @@ function walkMatchingFiles(rootDir, matchers, { excludeSet, maxScanDepth, platfo
   return results;
 }
 
-function buildScanTargets(state, config, { homeDir, platform }) {
+function buildScanTargets(session, config, { homeDir, platform }) {
   const targetsByKey = new Map();
 
   function addTarget(dirPath, patterns) {
@@ -189,12 +217,16 @@ function buildScanTargets(state, config, { homeDir, platform }) {
     }
   }
 
-  for (const root of state.watchedRoots ?? []) {
+  for (const root of session.roots ?? []) {
     addTarget(root, config.relativePatterns ?? []);
   }
 
   for (const globalPattern of config.globalPatterns ?? []) {
-    const { baseDir, relativePattern } = splitGlobalPattern(globalPattern, homeDir);
+    const scoped = scopeGlobalPatternForSession(globalPattern, session);
+    if (!scoped) {
+      continue;
+    }
+    const { baseDir, relativePattern } = splitGlobalPattern(scoped, homeDir);
     if (baseDir && relativePattern) {
       addTarget(baseDir, [relativePattern]);
     }
@@ -203,12 +235,13 @@ function buildScanTargets(state, config, { homeDir, platform }) {
   return [...targetsByKey.values()];
 }
 
-export function scanArtifacts(state, config, options = {}) {
+export function scanArtifacts(session, config, options = {}) {
   const now = options.now ?? Date.now();
   const platform = options.platform ?? process.platform;
   const homeDir = options.homeDir ?? os.homedir();
-  const sourcePaneId = options.sourcePaneId ?? null;
-  const agent = options.agent ?? null;
+  const sourcePaneId = options.sourcePaneId ?? session.sourcePaneId ?? null;
+  const agent = options.agent ?? session.agent ?? null;
+  const rootState = options.state ?? null;
 
   const caseInsensitive = platform === "win32";
   const excludeSet = new Set(
@@ -218,8 +251,8 @@ export function scanArtifacts(state, config, options = {}) {
   const maxHistory = config.maxHistory ?? 50;
   const freshnessWindowMs = config.freshnessWindowMs ?? 15000;
 
-  const seededSet = new Set(state.seededRoots ?? []);
-  const targets = buildScanTargets(state, config, { homeDir, platform });
+  const seededSet = new Set(session.seededRoots ?? []);
+  const targets = buildScanTargets(session, config, { homeDir, platform });
 
   let changed = false;
   let hasFreshArtifact = false;
@@ -240,12 +273,12 @@ export function scanArtifacts(state, config, options = {}) {
 
     if (!isSeeded) {
       seededSet.add(target.rootKey);
-      state.seededRoots = [...seededSet];
+      session.seededRoots = [...seededSet];
 
       for (const file of matched) {
         const fileKey = normalizePathKey(file.path, platform);
-        const prevMtime = state.knownFiles[fileKey];
-        state.knownFiles[fileKey] = file.mtimeMs;
+        const prevMtime = session.knownFiles[fileKey];
+        session.knownFiles[fileKey] = file.mtimeMs;
 
         const entry = {
           path: file.path,
@@ -254,8 +287,12 @@ export function scanArtifacts(state, config, options = {}) {
           mtimeMs: file.mtimeMs,
           sourcePaneId,
           agent,
+          sessionKey: session.sessionKey ?? null,
         };
-        upsertHistoryEntry(state, entry, { maxHistory, platform });
+        upsertSessionHistoryEntry(session, entry, { maxHistory, platform });
+        if (rootState) {
+          upsertGlobalHistoryEntry(rootState, entry, { maxHistory, platform });
+        }
 
         const isFresh = now - file.mtimeMs <= freshnessWindowMs && file.mtimeMs <= now + 5000;
         if (isFresh && (prevMtime === undefined || file.mtimeMs > prevMtime)) {
@@ -269,10 +306,10 @@ export function scanArtifacts(state, config, options = {}) {
 
     for (const file of matched) {
       const fileKey = normalizePathKey(file.path, platform);
-      const prevMtime = state.knownFiles[fileKey];
+      const prevMtime = session.knownFiles[fileKey];
 
       if (prevMtime === undefined || file.mtimeMs > prevMtime) {
-        state.knownFiles[fileKey] = file.mtimeMs;
+        session.knownFiles[fileKey] = file.mtimeMs;
         const entry = {
           path: file.path,
           title: extractMarkdownTitle(file.path),
@@ -280,8 +317,12 @@ export function scanArtifacts(state, config, options = {}) {
           mtimeMs: file.mtimeMs,
           sourcePaneId,
           agent,
+          sessionKey: session.sessionKey ?? null,
         };
-        upsertHistoryEntry(state, entry, { maxHistory, platform });
+        upsertSessionHistoryEntry(session, entry, { maxHistory, platform });
+        if (rootState) {
+          upsertGlobalHistoryEntry(rootState, entry, { maxHistory, platform });
+        }
         changed = true;
         hasFreshArtifact = true;
         detected.push(entry);
@@ -293,6 +334,6 @@ export function scanArtifacts(state, config, options = {}) {
     changed,
     hasFreshArtifact,
     detected,
-    state,
+    session,
   };
 }

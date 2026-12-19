@@ -25,6 +25,7 @@ const DIM = "\x1b[2m";
 const INVERSE = "\x1b[7m";
 const FG_CYAN = "\x1b[36m";
 const FG_GREEN = "\x1b[32m";
+const FG_MAGENTA = "\x1b[35m";
 const FG_YELLOW = "\x1b[33m";
 const FG_RED = "\x1b[31m";
 const BG_BAR = "\x1b[48;5;235m";
@@ -67,13 +68,49 @@ function padBar(text, width) {
   return text + " ".repeat(width - vis);
 }
 
+function formatSessionBadge(session, sessionKey) {
+  if (session?.agentSessionId) {
+    const prefix = session.agent ? `${session.agent}:` : "";
+    return `${prefix}${session.agentSessionId.slice(0, 8)}`;
+  }
+  if (session?.sourcePaneId) {
+    const prefix = session.agent ? `${session.agent}:` : "";
+    return `${prefix}${session.sourcePaneId}`;
+  }
+  if (sessionKey) {
+    return sessionKey.slice(0, 16);
+  }
+  return "";
+}
+
 function createViewer() {
   const config = loadConfig();
   const stateDir = getStateDir();
   const statePath = getStatePath();
+  const sessionKey = process.env.HERDR_ARTIFACT_SESSION_KEY || null;
 
   let state = loadState();
-  let currentIndex = Math.min(state.activeIndex ?? 0, Math.max(0, state.history.length - 1));
+
+  function getActiveSession(currentState = state) {
+    if (!sessionKey) {
+      return null;
+    }
+    return currentState.sessions?.[sessionKey] ?? null;
+  }
+
+  function getActiveHistory(currentState = state) {
+    if (sessionKey) {
+      return currentState.sessions?.[sessionKey]?.history ?? [];
+    }
+    return currentState.globalHistory ?? [];
+  }
+
+  const initialSession = getActiveSession(state);
+  const initialHistory = getActiveHistory(state);
+  let currentIndex = Math.min(
+    initialSession?.activeIndex ?? 0,
+    Math.max(0, initialHistory.length - 1),
+  );
   let scrollOffset = 0;
   let showHistoryOverlay = false;
   let historyCursor = currentIndex;
@@ -100,12 +137,13 @@ function createViewer() {
   }
 
   function getCurrentArtifact() {
-    if (!state.history || state.history.length === 0) {
+    const history = getActiveHistory();
+    if (!history || history.length === 0) {
       return null;
     }
-    const clamped = Math.max(0, Math.min(currentIndex, state.history.length - 1));
+    const clamped = Math.max(0, Math.min(currentIndex, history.length - 1));
     currentIndex = clamped;
-    return state.history[clamped];
+    return history[clamped];
   }
 
   function closeFileWatcher() {
@@ -198,7 +236,7 @@ function createViewer() {
     if (!artifact) {
       renderedLines = [
         "",
-        `  ${DIM}No artifacts detected yet.${RESET}`,
+        `  ${DIM}No artifacts detected for this session yet.${RESET}`,
         "",
         `  ${DIM}Waiting for agent-generated .md files in watched paths...${RESET}`,
         `  ${DIM}Press 'r' to rescan or 'q' to close.${RESET}`,
@@ -229,14 +267,18 @@ function createViewer() {
     const footerRows = 1;
     const bodyHeight = Math.max(1, rows - headerRows - footerRows);
 
+    const session = getActiveSession();
+    const history = getActiveHistory();
     const artifact = getCurrentArtifact();
-    const total = state.history.length;
+    const total = history.length;
     const positionTag = total > 0 ? `[${currentIndex + 1}/${total}]` : "[0/0]";
     const liveTag =
       currentIndex === 0 && total > 0 ? `${FG_GREEN}[LIVE]${RESET}` : `${FG_YELLOW}[HIST]${RESET}`;
+    const sessionBadge = formatSessionBadge(session, sessionKey);
+    const badgeChunk = sessionBadge ? ` ${FG_MAGENTA}[${sessionBadge}]${RESET}` : "";
     const title = artifact ? artifact.title : "Artifact Viewer";
     const shortPath = artifact ? shortenPath(artifact.path) : "";
-    const topRaw = ` ${BOLD}${FG_CYAN}${positionTag}${RESET} ${BOLD}${truncateLine(title, Math.max(10, Math.floor(columns * 0.45)))}${RESET}${shortPath ? ` ${DIM}· ${truncateLine(shortPath, Math.max(10, Math.floor(columns * 0.3)))}${RESET}` : ""} · ${liveTag}`;
+    const topRaw = ` ${BOLD}${FG_CYAN}${positionTag}${RESET}${badgeChunk} ${BOLD}${truncateLine(title, Math.max(10, Math.floor(columns * 0.4)))}${RESET}${shortPath ? ` ${DIM}· ${truncateLine(shortPath, Math.max(10, Math.floor(columns * 0.25)))}${RESET}` : ""} · ${liveTag}`;
     const topBar = `${BG_BAR}${padBar(topRaw, columns)}${RESET}`;
 
     const lines = [topBar];
@@ -247,9 +289,14 @@ function createViewer() {
     }
 
     if (showHistoryOverlay) {
-      lines.push(` ${BOLD}${FG_CYAN}Historial de artifacts (${total})${RESET} ${DIM}(↑/↓ elegir · Enter abrir · Esc/h cerrar)${RESET}`);
+      lines.push(
+        ` ${BOLD}${FG_CYAN}Historial de sesión (${total})${RESET} ${DIM}(↑/↓ elegir · Enter abrir · Esc/h cerrar)${RESET}`,
+      );
       const listHeight = Math.max(1, bodyHeight - 1);
-      const start = Math.max(0, Math.min(historyCursor - Math.floor(listHeight / 2), Math.max(0, total - listHeight)));
+      const start = Math.max(
+        0,
+        Math.min(historyCursor - Math.floor(listHeight / 2), Math.max(0, total - listHeight)),
+      );
 
       for (let i = 0; i < listHeight; i += 1) {
         const idx = start + i;
@@ -257,7 +304,7 @@ function createViewer() {
           lines.push("");
           continue;
         }
-        const item = state.history[idx];
+        const item = history[idx];
         const prefix = idx === currentIndex ? "*" : " ";
         const label = `${prefix} ${idx + 1}. ${item.title} · ${shortenPath(item.path)}`;
         const truncated = truncateLine(label, columns - 2);
@@ -291,47 +338,57 @@ function createViewer() {
   function reloadFromState() {
     const prevArtifact = getCurrentArtifact();
     const prevKey = prevArtifact ? normalizePathKey(prevArtifact.path) : null;
-    const prevTopKey = state.history[0] ? normalizePathKey(state.history[0].path) : null;
+    const prevHistory = getActiveHistory(state);
+    const prevTopKey = prevHistory[0] ? normalizePathKey(prevHistory[0].path) : null;
 
     state = loadState();
-    const newTopKey = state.history[0] ? normalizePathKey(state.history[0].path) : null;
+    const nextHistory = getActiveHistory(state);
+    const newTopKey = nextHistory[0] ? normalizePathKey(nextHistory[0].path) : null;
     const topChanged = Boolean(newTopKey && newTopKey !== prevTopKey);
 
-    if (state.history.length === 0) {
+    if (nextHistory.length === 0) {
       currentIndex = 0;
       hasNewerNotice = false;
     } else if (currentIndex === 0) {
       hasNewerNotice = false;
     } else if (prevKey) {
-      const relocated = state.history.findIndex(
+      const relocated = nextHistory.findIndex(
         (item) => normalizePathKey(item.path) === prevKey,
       );
       if (relocated !== -1) {
         currentIndex = relocated;
       } else {
-        currentIndex = Math.min(currentIndex, state.history.length - 1);
+        currentIndex = Math.min(currentIndex, nextHistory.length - 1);
       }
       if (topChanged && currentIndex > 0) {
         hasNewerNotice = true;
       }
     }
 
-    historyCursor = Math.min(historyCursor, Math.max(0, state.history.length - 1));
+    historyCursor = Math.min(historyCursor, Math.max(0, nextHistory.length - 1));
     loadActiveFileContent({ preserveScroll: !topChanged || currentIndex > 0 });
     render();
   }
 
   async function pollForNewArtifacts() {
-    if (cleanedUp || isPolling) {
+    if (cleanedUp || isPolling || !sessionKey) {
       return;
     }
     isPolling = true;
     try {
       const scanChanged = await withStateLock(async () => {
         const latestState = loadState();
-        const seededBefore = latestState.seededRoots.length;
-        const result = scanArtifacts(latestState, config);
-        if (result.changed || latestState.seededRoots.length !== seededBefore) {
+        const latestSession = latestState.sessions?.[sessionKey];
+        if (!latestSession) {
+          return false;
+        }
+        const seededBefore = latestSession.seededRoots.length;
+        const result = scanArtifacts(latestSession, config, {
+          sourcePaneId: latestSession.sourcePaneId,
+          agent: latestSession.agent,
+          state: latestState,
+        });
+        if (result.changed || latestSession.seededRoots.length !== seededBefore) {
           saveState(latestState);
         }
         return result.changed;
@@ -379,8 +436,9 @@ function createViewer() {
   }
 
   function selectArtifact(nextIndex) {
-    if (state.history.length === 0) return;
-    currentIndex = Math.max(0, Math.min(nextIndex, state.history.length - 1));
+    const history = getActiveHistory();
+    if (history.length === 0) return;
+    currentIndex = Math.max(0, Math.min(nextIndex, history.length - 1));
     if (currentIndex === 0) {
       hasNewerNotice = false;
     }
@@ -397,6 +455,8 @@ function createViewer() {
       process.exit(0);
     }
 
+    const history = getActiveHistory();
+
     if (showHistoryOverlay) {
       if (key === "h" || key === "H" || key === "\x1b") {
         showHistoryOverlay = false;
@@ -409,7 +469,7 @@ function createViewer() {
         return;
       }
       if (key === "\x1b[B" || key === "j") {
-        historyCursor = Math.min(Math.max(0, state.history.length - 1), historyCursor + 1);
+        historyCursor = Math.min(Math.max(0, history.length - 1), historyCursor + 1);
         render();
         return;
       }

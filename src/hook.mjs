@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.mjs";
 import {
@@ -11,11 +10,15 @@ import {
 } from "./herdr-cli.mjs";
 import { scanArtifacts } from "./scanner.mjs";
 import {
-  addWatchedRoot,
+  addSessionRoot,
+  buildSessionKey,
+  clearViewerPaneByPaneId,
+  clearViewerPaneByTabId,
+  findViewerPaneIds,
+  getOrCreateSession,
   loadState,
   normalizePathKey,
-  removeViewerPaneByPaneId,
-  removeViewerPaneByTabId,
+  pruneStaleSessions,
   saveState,
   withStateLock,
 } from "./state.mjs";
@@ -56,7 +59,7 @@ export async function handleHook(options = {}) {
         const rawClosedPaneId =
           event?.data?.pane_id ?? event?.pane_id ?? context?.focused_pane_id ?? null;
         const closedPaneId = rawClosedPaneId != null ? String(rawClosedPaneId) : null;
-        const removed = removeViewerPaneByPaneId(state, closedPaneId);
+        const removed = clearViewerPaneByPaneId(state, closedPaneId);
         if (removed) {
           saveState(state, { stateDir, env });
         }
@@ -66,7 +69,7 @@ export async function handleHook(options = {}) {
       if (eventName === "tab.closed") {
         const rawClosedTabId = event?.data?.tab_id ?? event?.tab_id ?? context?.tab_id ?? null;
         const closedTabId = rawClosedTabId != null ? String(rawClosedTabId) : null;
-        const removed = removeViewerPaneByTabId(state, closedTabId);
+        const removed = clearViewerPaneByTabId(state, closedTabId);
         if (removed) {
           saveState(state, { stateDir, env });
         }
@@ -76,17 +79,45 @@ export async function handleHook(options = {}) {
       const rawSourcePaneId =
         event?.data?.pane_id ?? event?.pane_id ?? context?.focused_pane_id ?? null;
       const sourcePaneId = rawSourcePaneId != null ? String(rawSourcePaneId) : null;
-      const tabId = String(
-        event?.data?.tab_id ?? event?.tab_id ?? context?.tab_id ?? "default",
-      );
-      const agent =
-        event?.data?.agent ?? event?.data?.agent_name ?? context?.agent ?? null;
 
-      if (!isManualAction && sourcePaneId && Object.values(state.viewerPanes).includes(sourcePaneId)) {
+      if (!isManualAction && sourcePaneId && findViewerPaneIds(state).includes(sourcePaneId)) {
         return { action: "ignored_viewer_pane", paneId: sourcePaneId };
       }
 
+      const paneInfo = sourcePaneId ? cli.getPane(sourcePaneId, { env }) : null;
+
+      const rawAgentSessionId =
+        paneInfo?.agent_session?.value ?? event?.data?.agent_session?.value ?? null;
+      const agentSessionId = rawAgentSessionId != null ? String(rawAgentSessionId) : null;
+
+      const rawAgent =
+        paneInfo?.agent ??
+        event?.data?.agent ??
+        event?.data?.agent_name ??
+        context?.agent ??
+        null;
+      const agent = rawAgent != null ? String(rawAgent) : null;
+
+      const tabId = String(
+        paneInfo?.tab_id ?? event?.data?.tab_id ?? event?.tab_id ?? context?.tab_id ?? "default",
+      );
+
+      const sessionKey = buildSessionKey({
+        agent,
+        agentSessionId,
+        sourcePaneId,
+        tabId,
+      });
+
+      const session = getOrCreateSession(state, sessionKey, {
+        agent,
+        agentSessionId,
+        sourcePaneId,
+        tabId,
+      });
+
       const candidateRoots = [
+        paneInfo?.cwd,
         context?.focused_pane_cwd,
         context?.worktree?.path,
         context?.workspace_cwd,
@@ -94,21 +125,24 @@ export async function handleHook(options = {}) {
       ];
       for (const root of candidateRoots) {
         if (isExistingDirectory(root)) {
-          addWatchedRoot(state, root, { platform: options.platform });
+          addSessionRoot(session, root, { platform: options.platform });
         }
       }
 
-      const scanResult = scanArtifacts(state, config, {
+      const scanResult = scanArtifacts(session, config, {
         now: options.now,
         homeDir: options.homeDir,
         platform: options.platform,
         sourcePaneId,
         agent,
+        state,
       });
+
+      pruneStaleSessions(state);
 
       const shouldOpen = isManualAction || scanResult.changed;
       if (shouldOpen) {
-        const existingViewerPaneId = state.viewerPanes[tabId];
+        const existingViewerPaneId = session.viewerPaneId;
         if (existingViewerPaneId) {
           const alivePane = cli.getPane(existingViewerPaneId, { env });
           if (alivePane) {
@@ -120,32 +154,35 @@ export async function handleHook(options = {}) {
               action: isManualAction ? "focused_existing" : "reused_existing",
               paneId: existingViewerPaneId,
               tabId,
+              sessionKey,
               scanResult,
             };
           }
-          delete state.viewerPanes[tabId];
+          session.viewerPaneId = null;
         }
 
         const opened = cli.openViewerSplit({
           targetPaneId: sourcePaneId,
           tabId,
+          sessionKey,
           focus: isManualAction,
           env,
         });
-        const resolvedTabId = opened.tabId || tabId;
-        state.viewerPanes[resolvedTabId] = opened.paneId;
+        session.viewerPaneId = opened.paneId;
+        session.tabId = opened.tabId || tabId;
         saveState(state, { stateDir, env });
 
         return {
           action: "opened_viewer",
           paneId: opened.paneId,
-          tabId: resolvedTabId,
+          tabId: session.tabId,
+          sessionKey,
           scanResult,
         };
       }
 
       saveState(state, { stateDir, env });
-      return { action: "scanned", scanResult };
+      return { action: "scanned", sessionKey, scanResult };
     },
     { stateDir, env },
   );
