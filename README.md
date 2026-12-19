@@ -2,7 +2,7 @@
 
 **English** | [Español](README.es.md)
 
-A zero-dependency [Herdr](https://github.com/herdr-dev/herdr) plugin that automatically detects agent-generated Markdown artifacts (plans, walkthroughs, notes) and displays them in a right-hand split pane (`split`) with live reload, ANSI rendering, and per-session history navigation.
+A zero-dependency [Herdr](https://github.com/herdrdev/herdr) plugin that automatically detects agent-generated Markdown artifacts (plans, walkthroughs, notes) and displays them in a right-hand split pane (`split`) with live reload, ANSI rendering, and per-session history navigation.
 
 - **Plugin ID:** `local.artifact-pane`
 - **Requirements:** Node.js `>= 20.0.0`, Herdr CLI `>= 0.7.0`

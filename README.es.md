@@ -2,7 +2,7 @@
 
 [English](README.md) | **Español**
 
-Plugin sin dependencias para [Herdr](https://github.com/herdr-dev/herdr) que detecta automáticamente artefactos Markdown (`.md`) generados por agentes (planes, walkthroughs, notas) y los muestra en un panel dividido (`split`) a la derecha con recarga en vivo, renderizado ANSI e historial navegable por sesión.
+Plugin sin dependencias para [Herdr](https://github.com/herdrdev/herdr) que detecta automáticamente artefactos Markdown (`.md`) generados por agentes (planes, walkthroughs, notas) y los muestra en un panel dividido (`split`) a la derecha con recarga en vivo, renderizado ANSI e historial navegable por sesión.
 
 - **ID del plugin:** `local.artifact-pane`
 - **Requisitos:** Node.js `>= 20.0.0`, CLI de Herdr `>= 0.7.0`
