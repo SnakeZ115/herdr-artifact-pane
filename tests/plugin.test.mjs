@@ -6,14 +6,22 @@ import path from "node:path";
 
 import { DEFAULT_CONFIG } from "../src/config.mjs";
 import {
+  buildSessionKey,
+  createEmptySession,
   createEmptyState,
+  getOrCreateSession,
   loadState,
   normalizePathKey,
+  pruneStaleSessions,
   saveState,
-  upsertHistoryEntry,
+  upsertSessionHistoryEntry,
   withStateLock,
 } from "../src/state.mjs";
-import { extractMarkdownTitle, scanArtifacts } from "../src/scanner.mjs";
+import {
+  extractMarkdownTitle,
+  scanArtifacts,
+  scopeGlobalPatternForSession,
+} from "../src/scanner.mjs";
 import { handleHook } from "../src/hook.mjs";
 import { buildOpenViewerArgs, openViewerSplit } from "../src/herdr-cli.mjs";
 import {
@@ -39,11 +47,213 @@ function writeFileWithMtime(filePath, content, mtimeMs) {
   fs.utimesSync(filePath, date, date);
 }
 
+function getEnvArgValues(args) {
+  const values = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--env" && i + 1 < args.length) {
+      values.push(args[i + 1]);
+    }
+  }
+  return values;
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("state", () => {
+  it("buildSessionKey prioritizes session:<agent>:<id>, falls back to pane:<id>, tab:<id>, and tab:default", () => {
+    assert.equal(
+      buildSessionKey({
+        agent: "AGY",
+        agentSessionId: "43ef282f-uuid",
+        sourcePaneId: "w1:p1",
+        tabId: "w1:t1",
+      }),
+      "session:agy:43ef282f-uuid",
+    );
+
+    assert.equal(
+      buildSessionKey({
+        agentSessionId: "sess-99",
+        sourcePaneId: "w1:p1",
+        tabId: "w1:t1",
+      }),
+      "session:agent:sess-99",
+    );
+
+    assert.equal(
+      buildSessionKey({
+        agent: "claude",
+        agentSessionId: "   ",
+        sourcePaneId: "w1:p2",
+        tabId: "w1:t1",
+      }),
+      "pane:w1:p2",
+    );
+
+    assert.equal(
+      buildSessionKey({
+        sourcePaneId: "",
+        tabId: "w1:t3",
+      }),
+      "tab:w1:t3",
+    );
+
+    assert.equal(buildSessionKey({}), "tab:default");
+  });
+
+  it("migrates v1 flat state.json to v2 schema while preserving globalHistory", () => {
+    const stateDir = makeTempDir("state-migrate-v1-");
+    const v1State = {
+      viewerPanes: { "w1:t1": "w1:p9" },
+      watchedRoots: ["/workspace/alpha"],
+      seededRoots: ["/workspace/alpha"],
+      knownFiles: { "/workspace/alpha/plans/a.md": 1_700_000_000_000 },
+      history: [
+        {
+          path: "/workspace/alpha/plans/a.md",
+          title: "Legacy Plan A",
+          detectedAt: "2026-01-01T00:00:00.000Z",
+          mtimeMs: 1_700_000_000_000,
+        },
+        { invalid: true },
+      ],
+    };
+
+    fs.writeFileSync(path.join(stateDir, "state.json"), JSON.stringify(v1State, null, 2), "utf8");
+
+    const loaded = loadState({ stateDir });
+    assert.equal(loaded.schemaVersion, 2);
+    assert.deepEqual(loaded.sessions, {});
+    assert.equal(loaded.globalHistory.length, 1);
+    assert.equal(loaded.globalHistory[0].title, "Legacy Plan A");
+    assert.equal(loaded.globalHistory[0].path, "/workspace/alpha/plans/a.md");
+    assert.equal("viewerPanes" in loaded, false);
+    assert.equal("knownFiles" in loaded, false);
+  });
+
+  it("deduplicates per-session history (including win32 case-insensitive), keeps newest first, and enforces maxHistory", () => {
+    const session = createEmptySession("session:agy:uuid-1");
+    const baseDir = makeTempDir("state-history-");
+
+    const fileA = path.join(baseDir, "PlanA.md");
+    const fileALower = path.join(baseDir, "plana.md");
+    const fileB = path.join(baseDir, "PlanB.md");
+    const fileC = path.join(baseDir, "PlanC.md");
+    const fileD = path.join(baseDir, "PlanD.md");
+
+    upsertSessionHistoryEntry(
+      session,
+      { path: fileA, title: "A v1", mtimeMs: 100 },
+      { maxHistory: 3, platform: "win32" },
+    );
+    upsertSessionHistoryEntry(
+      session,
+      { path: fileB, title: "B", mtimeMs: 200 },
+      { maxHistory: 3, platform: "win32" },
+    );
+    upsertSessionHistoryEntry(
+      session,
+      { path: fileALower, title: "A v2", mtimeMs: 300 },
+      { maxHistory: 3, platform: "win32" },
+    );
+
+    assert.equal(session.history.length, 2);
+    assert.equal(session.history[0].title, "A v2");
+    assert.equal(session.history[0].sessionKey, "session:agy:uuid-1");
+    assert.equal(session.history[1].title, "B");
+
+    upsertSessionHistoryEntry(
+      session,
+      { path: fileC, title: "C", mtimeMs: 400 },
+      { maxHistory: 3, platform: "win32" },
+    );
+    upsertSessionHistoryEntry(
+      session,
+      { path: fileD, title: "D", mtimeMs: 500 },
+      { maxHistory: 3, platform: "win32" },
+    );
+
+    assert.equal(session.history.length, 3);
+    assert.deepEqual(
+      session.history.map((e) => e.title),
+      ["D", "C", "A v2"],
+    );
+  });
+
+  it("serializes concurrent writes via withStateLock without lost updates", async () => {
+    const stateDir = makeTempDir("state-lock-");
+    const totalTasks = 12;
+    const sessionKey = "session:agy:concurrent-test";
+
+    await Promise.all(
+      Array.from({ length: totalTasks }, (_, i) =>
+        withStateLock(
+          async () => {
+            const state = loadState({ stateDir });
+            const session = getOrCreateSession(state, sessionKey, {
+              agent: "agy",
+              agentSessionId: "concurrent-test",
+            });
+            const current = session.knownFiles.counter ?? 0;
+            // Yield briefly inside the critical section to surface any race condition.
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            session.knownFiles.counter = current + 1;
+            session.knownFiles[`worker-${i}`] = i;
+            saveState(state, { stateDir });
+          },
+          { stateDir, timeoutMs: 5000 },
+        ),
+      ),
+    );
+
+    const finalState = loadState({ stateDir });
+    const finalSession = finalState.sessions[sessionKey];
+    assert.ok(finalSession);
+    assert.equal(finalSession.knownFiles.counter, totalTasks);
+    for (let i = 0; i < totalTasks; i += 1) {
+      assert.equal(finalSession.knownFiles[`worker-${i}`], i);
+    }
+  });
+
+  it("pruneStaleSessions keeps all active viewer sessions and prunes oldest inactive sessions", () => {
+    const state = createEmptyState();
+
+    state.sessions["active-old"] = createEmptySession("active-old", {
+      viewerPaneId: "w1:p10",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    state.sessions["active-mid"] = createEmptySession("active-mid", {
+      viewerPaneId: "w1:p11",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    });
+    state.sessions["inactive-oldest"] = createEmptySession("inactive-oldest", {
+      updatedAt: "2026-01-03T00:00:00.000Z",
+    });
+    state.sessions["inactive-middle"] = createEmptySession("inactive-middle", {
+      updatedAt: "2026-01-04T00:00:00.000Z",
+    });
+    state.sessions["inactive-newest"] = createEmptySession("inactive-newest", {
+      updatedAt: "2026-01-05T00:00:00.000Z",
+    });
+
+    const pruned = pruneStaleSessions(state, 3);
+    assert.equal(pruned, true);
+    assert.deepEqual(Object.keys(state.sessions).sort(), [
+      "active-mid",
+      "active-old",
+      "inactive-newest",
+    ]);
+
+    // When active sessions alone exceed maxSessions, none of the active viewers are evicted.
+    const prunedAgain = pruneStaleSessions(state, 1);
+    assert.equal(prunedAgain, true);
+    assert.deepEqual(Object.keys(state.sessions).sort(), ["active-mid", "active-old"]);
+  });
 });
 
 describe("scanner", () => {
@@ -56,26 +266,26 @@ describe("scanner", () => {
     const oldPlan = path.join(root, "plans", "legacy-plan.md");
     writeFileWithMtime(oldPlan, "# Legacy Plan\n\nDetails here.\n", oldMtime);
 
-    const state = createEmptyState();
-    state.watchedRoots.push(root);
+    const session = createEmptySession("pane:w1:p1");
+    session.roots.push(root);
     const config = {
       ...DEFAULT_CONFIG,
       globalPatterns: [],
       freshnessWindowMs: 15_000,
     };
 
-    const result = scanArtifacts(state, config, { now, homeDir });
+    const result = scanArtifacts(session, config, { now, homeDir });
 
     assert.equal(result.changed, false);
     assert.equal(result.hasFreshArtifact, false);
     assert.equal(result.detected.length, 0);
-    assert.equal(state.seededRoots.length, 1);
+    assert.equal(session.seededRoots.length, 1);
 
     const key = normalizePathKey(oldPlan);
-    assert.ok(Number.isFinite(state.knownFiles[key]));
-    assert.equal(state.history.length, 1);
-    assert.equal(state.history[0].title, "Legacy Plan");
-    assert.equal(state.history[0].path, path.resolve(oldPlan));
+    assert.ok(Number.isFinite(session.knownFiles[key]));
+    assert.equal(session.history.length, 1);
+    assert.equal(session.history[0].title, "Legacy Plan");
+    assert.equal(session.history[0].path, path.resolve(oldPlan));
   });
 
   it("detects newly created files within freshnessWindowMs and files modified later", () => {
@@ -86,32 +296,32 @@ describe("scanner", () => {
     const freshPlan = path.join(root, "plans", "fresh-plan.md");
     writeFileWithMtime(freshPlan, "# Fresh Plan\n", now - 2_000);
 
-    const state = createEmptyState();
-    state.watchedRoots.push(root);
+    const session = createEmptySession("pane:w1:p1");
+    session.roots.push(root);
     const config = {
       ...DEFAULT_CONFIG,
       globalPatterns: [],
       freshnessWindowMs: 15_000,
     };
 
-    const first = scanArtifacts(state, config, { now, homeDir });
+    const first = scanArtifacts(session, config, { now, homeDir });
     assert.equal(first.changed, true);
     assert.equal(first.hasFreshArtifact, true);
     assert.equal(first.detected.length, 1);
     assert.equal(first.detected[0].title, "Fresh Plan");
 
     // Re-scanning without changes should not trigger again.
-    const second = scanArtifacts(state, config, { now: now + 5_000, homeDir });
+    const second = scanArtifacts(session, config, { now: now + 5_000, homeDir });
     assert.equal(second.changed, false);
     assert.equal(second.detected.length, 0);
 
     // Modifying the file with a newer mtime should trigger detection.
     writeFileWithMtime(freshPlan, "# Updated Fresh Plan\n", now + 10_000);
-    const third = scanArtifacts(state, config, { now: now + 10_000, homeDir });
+    const third = scanArtifacts(session, config, { now: now + 10_000, homeDir });
     assert.equal(third.changed, true);
     assert.equal(third.detected.length, 1);
     assert.equal(third.detected[0].title, "Updated Fresh Plan");
-    assert.equal(state.history[0].title, "Updated Fresh Plan");
+    assert.equal(session.history[0].title, "Updated Fresh Plan");
   });
 
   it("extracts # Heading titles (including with YAML frontmatter) and falls back to basename", () => {
@@ -144,8 +354,8 @@ describe("scanner", () => {
     writeFileWithMtime(path.join(root, ".worktrees", "plans", "wt-plan.md"), "# Ignored WT\n", now);
     writeFileWithMtime(path.join(root, "plans", "valid-plan.md"), "# Valid Plan\n", now);
 
-    const state = createEmptyState();
-    state.watchedRoots.push(root);
+    const session = createEmptySession("pane:w1:p1");
+    session.roots.push(root);
     const config = {
       ...DEFAULT_CONFIG,
       globalPatterns: [],
@@ -153,74 +363,84 @@ describe("scanner", () => {
       freshnessWindowMs: 15_000,
     };
 
-    const result = scanArtifacts(state, config, { now, homeDir });
+    const result = scanArtifacts(session, config, { now, homeDir });
     assert.equal(result.changed, true);
     assert.equal(result.detected.length, 1);
     assert.equal(result.detected[0].title, "Valid Plan");
-    assert.equal(state.history.length, 1);
-  });
-});
-
-describe("state", () => {
-  it("deduplicates paths (including win32 case-insensitive), keeps newest first, and enforces maxHistory", () => {
-    const state = createEmptyState();
-    const baseDir = makeTempDir("state-history-");
-
-    const fileA = path.join(baseDir, "PlanA.md");
-    const fileALower = path.join(baseDir, "plana.md");
-    const fileB = path.join(baseDir, "PlanB.md");
-    const fileC = path.join(baseDir, "PlanC.md");
-    const fileD = path.join(baseDir, "PlanD.md");
-
-    upsertHistoryEntry(state, { path: fileA, title: "A v1", mtimeMs: 100 }, { maxHistory: 3, platform: "win32" });
-    upsertHistoryEntry(state, { path: fileB, title: "B", mtimeMs: 200 }, { maxHistory: 3, platform: "win32" });
-    upsertHistoryEntry(state, { path: fileALower, title: "A v2", mtimeMs: 300 }, { maxHistory: 3, platform: "win32" });
-
-    assert.equal(state.history.length, 2);
-    assert.equal(state.history[0].title, "A v2");
-    assert.equal(state.history[1].title, "B");
-
-    upsertHistoryEntry(state, { path: fileC, title: "C", mtimeMs: 400 }, { maxHistory: 3, platform: "win32" });
-    upsertHistoryEntry(state, { path: fileD, title: "D", mtimeMs: 500 }, { maxHistory: 3, platform: "win32" });
-
-    assert.equal(state.history.length, 3);
-    assert.deepEqual(
-      state.history.map((e) => e.title),
-      ["D", "C", "A v2"],
-    );
+    assert.equal(session.history.length, 1);
   });
 
-  it("serializes concurrent writes via withStateLock without lost updates", async () => {
-    const stateDir = makeTempDir("state-lock-");
-    const totalTasks = 12;
+  it("scopeGlobalPatternForSession narrows agy brain globs to agentSessionId and excludes foreign agent patterns", () => {
+    const agySession = createEmptySession("session:agy:uuid-1", {
+      agent: "agy",
+      agentSessionId: "uuid-1",
+    });
 
-    await Promise.all(
-      Array.from({ length: totalTasks }, (_, i) =>
-        withStateLock(
-          async () => {
-            const state = loadState({ stateDir });
-            const current = state.knownFiles.counter ?? 0;
-            // Yield briefly inside the critical section to surface any race condition.
-            await new Promise((resolve) => setTimeout(resolve, 5));
-            state.knownFiles.counter = current + 1;
-            state.knownFiles[`worker-${i}`] = i;
-            saveState(state, { stateDir });
-          },
-          { stateDir, timeoutMs: 5000 },
-        ),
+    assert.equal(
+      scopeGlobalPatternForSession(
+        "~/.gemini/antigravity-cli/brain/**/implementation_plan.md",
+        agySession,
       ),
+      "~/.gemini/antigravity-cli/brain/uuid-1/implementation_plan.md",
+    );
+    assert.equal(scopeGlobalPatternForSession("~/.claude/plans/**/*.md", agySession), null);
+
+    const claudeSession = createEmptySession("session:claude:c-1", {
+      agent: "claude",
+      agentSessionId: "c-1",
+    });
+    assert.equal(
+      scopeGlobalPatternForSession(
+        "~/.gemini/antigravity-cli/brain/**/implementation_plan.md",
+        claudeSession,
+      ),
+      null,
+    );
+    assert.equal(
+      scopeGlobalPatternForSession("~/.claude/plans/**/*.md", claudeSession),
+      "~/.claude/plans/**/*.md",
     );
 
-    const finalState = loadState({ stateDir });
-    assert.equal(finalState.knownFiles.counter, totalTasks);
-    for (let i = 0; i < totalTasks; i += 1) {
-      assert.equal(finalState.knownFiles[`worker-${i}`], i);
-    }
+    // End-to-end scan verification: agy uuid-1 ONLY picks up brain/uuid-1/implementation_plan.md.
+    const homeDir = makeTempDir("scanner-scoped-home-");
+    const now = 1_700_000_250_000;
+
+    const ownPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "uuid-1",
+      "implementation_plan.md",
+    );
+    const otherSessionPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "uuid-2",
+      "implementation_plan.md",
+    );
+    const claudePlan = path.join(homeDir, ".claude", "plans", "claude-plan.md");
+
+    writeFileWithMtime(ownPlan, "# Own UUID-1 Plan\n", now);
+    writeFileWithMtime(otherSessionPlan, "# Foreign UUID-2 Plan\n", now);
+    writeFileWithMtime(claudePlan, "# Foreign Claude Plan\n", now);
+
+    const result = scanArtifacts(agySession, DEFAULT_CONFIG, { now, homeDir });
+    assert.equal(result.changed, true);
+    assert.equal(result.detected.length, 1);
+    assert.equal(result.detected[0].title, "Own UUID-1 Plan");
+    assert.equal(result.detected[0].path, path.resolve(ownPlan));
+    assert.deepEqual(
+      agySession.history.map((e) => e.path),
+      [path.resolve(ownPlan)],
+    );
   });
 });
 
 describe("hook", () => {
-  function setupHookSandbox() {
+  function setupHookSandbox(configOverrides = { globalPatterns: [] }) {
     const sandbox = makeTempDir("hook-sandbox-");
     const stateDir = path.join(sandbox, "state");
     const configDir = path.join(sandbox, "config");
@@ -234,17 +454,241 @@ describe("hook", () => {
 
     fs.writeFileSync(
       path.join(configDir, "config.json"),
-      JSON.stringify({ ...DEFAULT_CONFIG, globalPatterns: [] }, null, 2),
+      JSON.stringify({ ...DEFAULT_CONFIG, ...configOverrides }, null, 2),
       "utf8",
     );
 
     return { stateDir, configDir, workspaceDir, homeDir };
   }
 
-  it("cleans viewerPanes by value on pane.closed even when tab_id is absent", async () => {
+  it("isolates two distinct agy sessions across tabs with independent viewers and brain artifacts", async () => {
+    const { stateDir, configDir, workspaceDir, homeDir } = setupHookSandbox({
+      globalPatterns: [...DEFAULT_CONFIG.globalPatterns],
+    });
+    const now = 1_700_000_500_000;
+
+    const sessionId1 = "43ef282f-1111-4444-8888-aaaaaaaaaaaa";
+    const sessionId2 = "db7789e7-2222-4444-8888-bbbbbbbbbbbb";
+    const key1 = `session:agy:${sessionId1}`;
+    const key2 = `session:agy:${sessionId2}`;
+
+    const plan1 = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      sessionId1,
+      "implementation_plan.md",
+    );
+    const plan2 = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      sessionId2,
+      "implementation_plan.md",
+    );
+
+    writeFileWithMtime(plan1, "# Session 1 Plan\n", now);
+    writeFileWithMtime(plan2, "# Session 2 Plan\n", now);
+
+    const panes = {
+      "w1:p1": {
+        pane_id: "w1:p1",
+        tab_id: "w1:t1",
+        cwd: workspaceDir,
+        agent: "agy",
+        agent_session: { value: sessionId1 },
+      },
+      "w1:p4": {
+        pane_id: "w1:p4",
+        tab_id: "w1:t2",
+        cwd: workspaceDir,
+        agent: "agy",
+        agent_session: { value: sessionId2 },
+      },
+    };
+
+    const openPayloads = [];
+    let viewerSeq = 10;
+    const cli = {
+      getPane: (id) => panes[id] ?? null,
+      focusPane: () => true,
+      openViewerSplit: (payload) => {
+        openPayloads.push(payload);
+        viewerSeq += 1;
+        const paneId = `w1:p${viewerSeq}`;
+        panes[paneId] = { pane_id: paneId, tab_id: payload.tabId };
+        return { paneId, tabId: payload.tabId };
+      },
+    };
+
+    const res1 = await handleHook({
+      argv: [],
+      now,
+      stateDir,
+      configDir,
+      homeDir,
+      env: {
+        HERDR_PLUGIN_EVENT: "agent.turn.completed",
+        HERDR_PLUGIN_CONTEXT_JSON: JSON.stringify({
+          tab_id: "w1:t1",
+          focused_pane_id: "w1:p1",
+          focused_pane_cwd: workspaceDir,
+        }),
+        HERDR_PLUGIN_EVENT_JSON: JSON.stringify({ data: { pane_id: "w1:p1", tab_id: "w1:t1" } }),
+      },
+      cli,
+    });
+
+    const res2 = await handleHook({
+      argv: [],
+      now,
+      stateDir,
+      configDir,
+      homeDir,
+      env: {
+        HERDR_PLUGIN_EVENT: "agent.turn.completed",
+        HERDR_PLUGIN_CONTEXT_JSON: JSON.stringify({
+          tab_id: "w1:t2",
+          focused_pane_id: "w1:p4",
+          focused_pane_cwd: workspaceDir,
+        }),
+        HERDR_PLUGIN_EVENT_JSON: JSON.stringify({ data: { pane_id: "w1:p4", tab_id: "w1:t2" } }),
+      },
+      cli,
+    });
+
+    assert.equal(res1.action, "opened_viewer");
+    assert.equal(res2.action, "opened_viewer");
+    assert.equal(res1.sessionKey, key1);
+    assert.equal(res2.sessionKey, key2);
+    assert.notEqual(res1.paneId, res2.paneId);
+
+    assert.equal(openPayloads.length, 2);
+    assert.equal(openPayloads[0].sessionKey, key1);
+    assert.equal(openPayloads[0].targetPaneId, "w1:p1");
+    assert.ok(
+      getEnvArgValues(buildOpenViewerArgs(openPayloads[0])).includes(
+        `HERDR_ARTIFACT_SESSION_KEY=${key1}`,
+      ),
+    );
+    assert.equal(openPayloads[1].sessionKey, key2);
+    assert.equal(openPayloads[1].targetPaneId, "w1:p4");
+    assert.ok(
+      getEnvArgValues(buildOpenViewerArgs(openPayloads[1])).includes(
+        `HERDR_ARTIFACT_SESSION_KEY=${key2}`,
+      ),
+    );
+
+    const saved = loadState({ stateDir });
+    assert.equal(saved.sessions[key1].viewerPaneId, res1.paneId);
+    assert.equal(saved.sessions[key2].viewerPaneId, res2.paneId);
+    assert.deepEqual(
+      saved.sessions[key1].history.map((e) => e.path),
+      [path.resolve(plan1)],
+    );
+    assert.deepEqual(
+      saved.sessions[key2].history.map((e) => e.path),
+      [path.resolve(plan2)],
+    );
+  });
+
+  it("gives two distinct agent sessions inside the same tab their own viewerPaneId and --target-pane", async () => {
+    const { stateDir, configDir, homeDir } = setupHookSandbox();
+    const rootA = makeTempDir("same-tab-a-");
+    const rootB = makeTempDir("same-tab-b-");
+    const now = 1_700_000_550_000;
+
+    writeFileWithMtime(path.join(rootA, "plans", "a.md"), "# Plan A\n", now);
+    writeFileWithMtime(path.join(rootB, "plans", "b.md"), "# Plan B\n", now);
+
+    const panes = {
+      "w1:p1": {
+        pane_id: "w1:p1",
+        tab_id: "w1:t1",
+        cwd: rootA,
+        agent: "agy",
+        agent_session: { value: "sess-a" },
+      },
+      "w1:p2": {
+        pane_id: "w1:p2",
+        tab_id: "w1:t1",
+        cwd: rootB,
+        agent: "claude",
+        agent_session: { value: "sess-b" },
+      },
+    };
+
+    const openPayloads = [];
+    const cli = {
+      getPane: (id) => panes[id] ?? null,
+      focusPane: () => true,
+      openViewerSplit: (payload) => {
+        openPayloads.push(payload);
+        const paneId = `w1:viewer-${openPayloads.length}`;
+        panes[paneId] = { pane_id: paneId, tab_id: payload.tabId };
+        return { paneId, tabId: payload.tabId };
+      },
+    };
+
+    const resA = await handleHook({
+      argv: [],
+      now,
+      stateDir,
+      configDir,
+      homeDir,
+      env: {
+        HERDR_PLUGIN_EVENT: "agent.turn.completed",
+        HERDR_PLUGIN_CONTEXT_JSON: JSON.stringify({ tab_id: "w1:t1", focused_pane_id: "w1:p1" }),
+        HERDR_PLUGIN_EVENT_JSON: JSON.stringify({ data: { pane_id: "w1:p1", tab_id: "w1:t1" } }),
+      },
+      cli,
+    });
+
+    const resB = await handleHook({
+      argv: [],
+      now,
+      stateDir,
+      configDir,
+      homeDir,
+      env: {
+        HERDR_PLUGIN_EVENT: "agent.turn.completed",
+        HERDR_PLUGIN_CONTEXT_JSON: JSON.stringify({ tab_id: "w1:t1", focused_pane_id: "w1:p2" }),
+        HERDR_PLUGIN_EVENT_JSON: JSON.stringify({ data: { pane_id: "w1:p2", tab_id: "w1:t1" } }),
+      },
+      cli,
+    });
+
+    assert.equal(resA.action, "opened_viewer");
+    assert.equal(resB.action, "opened_viewer");
+    assert.notEqual(resA.paneId, resB.paneId);
+    assert.equal(openPayloads[0].targetPaneId, "w1:p1");
+    assert.equal(openPayloads[1].targetPaneId, "w1:p2");
+
+    const argsA = buildOpenViewerArgs(openPayloads[0]);
+    const argsB = buildOpenViewerArgs(openPayloads[1]);
+    assert.equal(argsA[argsA.indexOf("--target-pane") + 1], "w1:p1");
+    assert.equal(argsB[argsB.indexOf("--target-pane") + 1], "w1:p2");
+
+    const saved = loadState({ stateDir });
+    assert.equal(saved.sessions["session:agy:sess-a"].viewerPaneId, resA.paneId);
+    assert.equal(saved.sessions["session:claude:sess-b"].viewerPaneId, resB.paneId);
+  });
+
+  it("clears ONLY the closed viewer session viewerPaneId on pane.closed without disturbing other active sessions", async () => {
     const { stateDir, configDir, homeDir } = setupHookSandbox();
     const initial = createEmptyState();
-    initial.viewerPanes = { "tab-1": "pane-viewer-1", "tab-2": "pane-viewer-2" };
+    initial.sessions["session:agy:s1"] = createEmptySession("session:agy:s1", {
+      tabId: "w1:t1",
+      sourcePaneId: "w1:p1",
+      viewerPaneId: "w1:viewer-1",
+    });
+    initial.sessions["session:agy:s2"] = createEmptySession("session:agy:s2", {
+      tabId: "w1:t1",
+      sourcePaneId: "w1:p2",
+      viewerPaneId: "w1:viewer-2",
+    });
     saveState(initial, { stateDir });
 
     const res = await handleHook({
@@ -255,20 +699,32 @@ describe("hook", () => {
       env: {
         HERDR_PLUGIN_EVENT: "pane.closed",
         HERDR_PLUGIN_CONTEXT_JSON: JSON.stringify({}),
-        HERDR_PLUGIN_EVENT_JSON: JSON.stringify({ data: { pane_id: "pane-viewer-1" } }),
+        HERDR_PLUGIN_EVENT_JSON: JSON.stringify({ data: { pane_id: "w1:viewer-1" } }),
       },
     });
 
     assert.equal(res.action, "pane.closed");
     assert.equal(res.removed, true);
     const updated = loadState({ stateDir });
-    assert.deepEqual(updated.viewerPanes, { "tab-2": "pane-viewer-2" });
+    assert.equal(updated.sessions["session:agy:s1"].viewerPaneId, null);
+    assert.equal(updated.sessions["session:agy:s2"].viewerPaneId, "w1:viewer-2");
   });
 
-  it("cleans viewerPanes by key on tab.closed", async () => {
+  it("clears viewerPaneId for all sessions belonging to the closed tab on tab.closed without affecting other tabs", async () => {
     const { stateDir, configDir, homeDir } = setupHookSandbox();
     const initial = createEmptyState();
-    initial.viewerPanes = { "tab-1": "pane-viewer-1", "tab-2": "pane-viewer-2" };
+    initial.sessions["session:agy:t1-a"] = createEmptySession("session:agy:t1-a", {
+      tabId: "w1:t1",
+      viewerPaneId: "w1:viewer-1",
+    });
+    initial.sessions["session:agy:t1-b"] = createEmptySession("session:agy:t1-b", {
+      tabId: "w1:t1",
+      viewerPaneId: "w1:viewer-2",
+    });
+    initial.sessions["session:agy:t2-a"] = createEmptySession("session:agy:t2-a", {
+      tabId: "w1:t2",
+      viewerPaneId: "w1:viewer-3",
+    });
     saveState(initial, { stateDir });
 
     const res = await handleHook({
@@ -279,20 +735,25 @@ describe("hook", () => {
       env: {
         HERDR_PLUGIN_EVENT: "tab.closed",
         HERDR_PLUGIN_CONTEXT_JSON: JSON.stringify({}),
-        HERDR_PLUGIN_EVENT_JSON: JSON.stringify({ data: { tab_id: "tab-2" } }),
+        HERDR_PLUGIN_EVENT_JSON: JSON.stringify({ data: { tab_id: "w1:t1" } }),
       },
     });
 
     assert.equal(res.action, "tab.closed");
     assert.equal(res.removed, true);
     const updated = loadState({ stateDir });
-    assert.deepEqual(updated.viewerPanes, { "tab-1": "pane-viewer-1" });
+    assert.equal(updated.sessions["session:agy:t1-a"].viewerPaneId, null);
+    assert.equal(updated.sessions["session:agy:t1-b"].viewerPaneId, null);
+    assert.equal(updated.sessions["session:agy:t2-a"].viewerPaneId, "w1:viewer-3");
   });
 
-  it("ignores events originating from its own viewer pane", async () => {
+  it("ignores events originating from any registered viewerPaneId", async () => {
     const { stateDir, configDir, workspaceDir, homeDir } = setupHookSandbox();
     const initial = createEmptyState();
-    initial.viewerPanes = { "tab-1": "pane-viewer-1" };
+    initial.sessions["session:agy:s1"] = createEmptySession("session:agy:s1", {
+      tabId: "w1:t1",
+      viewerPaneId: "pane-viewer-1",
+    });
     saveState(initial, { stateDir });
 
     let openCalled = false;
@@ -304,7 +765,7 @@ describe("hook", () => {
       env: {
         HERDR_PLUGIN_EVENT: "agent.turn.completed",
         HERDR_PLUGIN_CONTEXT_JSON: JSON.stringify({
-          tab_id: "tab-1",
+          tab_id: "w1:t1",
           focused_pane_id: "pane-viewer-1",
           focused_pane_cwd: workspaceDir,
         }),
@@ -315,7 +776,7 @@ describe("hook", () => {
         focusPane: () => true,
         openViewerSplit: () => {
           openCalled = true;
-          return { paneId: "pane-dup", tabId: "tab-1" };
+          return { paneId: "pane-dup", tabId: "w1:t1" };
         },
       },
     });
@@ -330,7 +791,11 @@ describe("hook", () => {
     writeFileWithMtime(path.join(workspaceDir, "plans", "new.md"), "# New Plan\n", now);
 
     const initial = createEmptyState();
-    initial.viewerPanes = { "tab-1": "pane-viewer-live" };
+    initial.sessions["pane:pane-agent-1"] = createEmptySession("pane:pane-agent-1", {
+      tabId: "tab-1",
+      sourcePaneId: "pane-agent-1",
+      viewerPaneId: "pane-viewer-live",
+    });
     saveState(initial, { stateDir });
 
     let openCalls = 0;
@@ -405,7 +870,7 @@ describe("hook", () => {
     assert.equal(openPayloads.length, 1);
     assert.equal(openPayloads[0].focus, false);
 
-    // Manual action on a different tab without an existing viewer must pass focus: true.
+    // Manual action on a different session without an existing viewer must pass focus: true.
     const manualRes = await handleHook({
       argv: ["--open-latest"],
       now: now + 1_000,
@@ -437,10 +902,11 @@ describe("hook", () => {
 });
 
 describe("herdr-cli", () => {
-  it("buildOpenViewerArgs omits --cwd and includes split, direction, focus flag, and tab env", () => {
+  it("buildOpenViewerArgs omits --cwd and includes split, direction, focus flag, sessionKey env, and tab env", () => {
     const autoArgs = buildOpenViewerArgs({
       targetPaneId: "pane-10",
       tabId: "tab-99",
+      sessionKey: "session:agy:uuid-99",
       focus: false,
     });
 
@@ -453,12 +919,15 @@ describe("herdr-cli", () => {
     assert.equal(autoArgs.includes("--focus"), false);
     assert.equal(autoArgs.includes("--target-pane"), true);
     assert.equal(autoArgs[autoArgs.indexOf("--target-pane") + 1], "pane-10");
-    assert.equal(autoArgs.includes("--env"), true);
-    assert.equal(autoArgs[autoArgs.indexOf("--env") + 1], "HERDR_ARTIFACT_TAB_ID=tab-99");
+    assert.deepEqual(getEnvArgValues(autoArgs), [
+      "HERDR_ARTIFACT_SESSION_KEY=session:agy:uuid-99",
+      "HERDR_ARTIFACT_TAB_ID=tab-99",
+    ]);
 
     const manualArgs = buildOpenViewerArgs({
       targetPaneId: "pane-10",
       tabId: "tab-99",
+      sessionKey: "session:agy:uuid-99",
       focus: true,
     });
     assert.equal(manualArgs.includes("--focus"), true);
@@ -466,13 +935,14 @@ describe("herdr-cli", () => {
     assert.equal(manualArgs.includes("--cwd"), false);
   });
 
-  it("openViewerSplit parses result.plugin_pane.pane.pane_id properly", () => {
+  it("openViewerSplit parses result.plugin_pane.pane.pane_id and forwards sessionKey env properly", () => {
     let capturedBin = null;
     let capturedArgs = null;
 
     const result = openViewerSplit({
       targetPaneId: "pane-src",
       tabId: "tab-7",
+      sessionKey: "session:agy:uuid-7",
       focus: false,
       bin: "herdr-mock",
       execFileSync: (bin, args) => {
@@ -494,6 +964,10 @@ describe("herdr-cli", () => {
     assert.equal(capturedBin, "herdr-mock");
     assert.equal(capturedArgs.includes("--no-focus"), true);
     assert.equal(capturedArgs.includes("--cwd"), false);
+    assert.deepEqual(getEnvArgValues(capturedArgs), [
+      "HERDR_ARTIFACT_SESSION_KEY=session:agy:uuid-7",
+      "HERDR_ARTIFACT_TAB_ID=tab-7",
+    ]);
     assert.deepEqual(result, {
       paneId: "pane-viewer-42",
       tabId: "tab-7",
