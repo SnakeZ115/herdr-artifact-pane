@@ -9,7 +9,14 @@ Plugin para [Herdr](https://github.com/herdr-dev/herdr) que detecta automáticam
 
 ## Cómo funciona
 
-El plugin escucha los eventos `pane.agent_detected`, `pane.agent_status_changed`, `pane.closed` y `tab.closed` mediante `src/hook.mjs`. Cuando detecta un artefacto nuevo o actualizado dentro de la ventana de frescura configurada, abre (o reutiliza) el panel visor `viewer` (`src/viewer.mjs`) en la pestaña activa, mantiene sincronizado el archivo en tiempo real (`[LIVE]`) y conserva un historial navegable (`[HIST]`).
+El plugin escucha los eventos `pane.agent_detected`, `pane.agent_status_changed`, `pane.closed` y `tab.closed` mediante `src/hook.mjs`. Cuando detecta un artefacto nuevo o actualizado dentro de la ventana de frescura configurada, abre (o reutiliza) un panel visor `viewer` (`src/viewer.mjs`) dividido a la derecha para esa sesión, mantiene sincronizado el archivo en tiempo real (`[LIVE]`) y conserva un historial navegable (`[HIST]`).
+
+### Visor independiente por sesión
+
+Cada sesión activa de agente —tanto en distintas pestañas como en múltiples paneles dentro de la misma pestaña— obtiene su propio panel visor dividido a la derecha, un historial aislado y escaneo acotado de artefactos:
+
+- **Escaneo acotado:** las sesiones de Antigravity (`agy`) acotan automáticamente el escaneo a su propia carpeta `~/.gemini/antigravity-cli/brain/<session_id>/`.
+- **Directorios globales planos:** los agentes que comparten un directorio global plano (como Claude Code en `~/.claude/plans/`) siguen manteniendo paneles visores e historiales independientes por sesión.
 
 ## Instalación
 
@@ -82,16 +89,16 @@ Ejemplo de `HERDR_PLUGIN_CONFIG_DIR/config.json`:
 | `[` / `←` / `p` | Ir al artefacto anterior (más antiguo en el historial). |
 | `]` / `→` / `n` | Ir al artefacto siguiente (más reciente en el historial). |
 | `0` / `g` | Saltar al artefacto más reciente (`[LIVE]`). |
-| `h` | Abrir o cerrar la lista de historial (`↑`/`↓` o `k`/`j` para elegir, `Enter` para abrir, `Esc`/`h` para cerrar). |
+| `h` | Abrir o cerrar el historial de la sesión actual (`↑`/`↓` o `k`/`j` para elegir, `Enter` para abrir, `Esc`/`h` para cerrar). |
 | `↑` / `↓` / `j` / `k` / `PgUp` / `PgDn` / `Home` / `End` | Desplazarse por el documento Markdown actual. |
 | `r` | Recargar el estado y forzar un reescaneo inmediato de artefactos. |
 | `q` / `Ctrl+C` | Cerrar el visor restaurando el terminal. |
 
-> Cuando estás revisando un elemento antiguo del historial (`[HIST]`) y aparece un artefacto nuevo, la barra superior muestra un aviso para volver al último con `0` o `g`.
+> La barra superior muestra una insignia compacta de la sesión activa (por ejemplo, `[agy:db7789e7]`). Cuando estás revisando un elemento antiguo del historial (`[HIST]`) y aparece un artefacto nuevo, la barra muestra un aviso para volver al último con `0` o `g`.
 
 ### Acción manual `open-latest`
 
-El plugin registra la acción `open-latest` (*Open latest artifact*), disponible en los contextos `workspace` y `pane` (ejecuta `node src/hook.mjs --open-latest`). Permite reescanear las rutas vigiladas y abrir el visor en un panel dividido o enfocar el panel visor si ya está abierto en la pestaña actual.
+El plugin registra la acción `open-latest` (*Open latest artifact*), disponible en los contextos `workspace` y `pane` (ejecuta `node src/hook.mjs --open-latest`). Permite reescanear las rutas vigiladas y abrir el visor en un panel dividido o enfocar el panel visor si ya está abierto para la sesión actual.
 
 ## Pruebas
 
