@@ -5,6 +5,8 @@ import path from "node:path";
 
 const DEFAULT_LOCK_TIMEOUT_MS = 3000;
 const DEFAULT_STALE_LOCK_MS = 25000;
+const DEFAULT_MAX_SESSIONS = 30;
+const DEFAULT_MAX_HISTORY = 50;
 const RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
 
 function sleep(ms) {
@@ -42,29 +44,78 @@ export function getLockPath(options = {}) {
   return path.join(stateDir, "state.lock");
 }
 
-export function createEmptyState() {
+export function buildSessionKey({ agent, agentSessionId, sourcePaneId, tabId } = {}) {
+  if (agentSessionId && String(agentSessionId).trim() !== "") {
+    const normalizedAgent =
+      agent && String(agent).trim() !== "" ? String(agent).trim().toLowerCase() : "agent";
+    return `session:${normalizedAgent}:${String(agentSessionId).trim()}`;
+  }
+  if (sourcePaneId && String(sourcePaneId).trim() !== "") {
+    return `pane:${String(sourcePaneId).trim()}`;
+  }
+  if (tabId && String(tabId).trim() !== "") {
+    return `tab:${String(tabId).trim()}`;
+  }
+  return "tab:default";
+}
+
+export function createEmptySession(sessionKey, meta = {}) {
   return {
-    viewerPanes: {},
+    sessionKey: String(sessionKey),
+    agentSessionId: meta.agentSessionId ? String(meta.agentSessionId) : null,
+    agent: meta.agent ? String(meta.agent) : null,
+    tabId: meta.tabId ? String(meta.tabId) : null,
+    sourcePaneId: meta.sourcePaneId ? String(meta.sourcePaneId) : null,
+    viewerPaneId: meta.viewerPaneId ? String(meta.viewerPaneId) : null,
+    roots: [],
     knownFiles: {},
     seededRoots: [],
     history: [],
     activeIndex: 0,
-    watchedRoots: [],
+    updatedAt: meta.updatedAt ?? new Date().toISOString(),
   };
 }
 
-function sanitizeState(raw) {
-  const base = createEmptyState();
+export function createEmptyState() {
+  return {
+    schemaVersion: 2,
+    sessions: {},
+    globalHistory: [],
+  };
+}
+
+function sanitizeHistoryList(rawHistory) {
+  if (!Array.isArray(rawHistory)) {
+    return [];
+  }
+  return rawHistory.filter(
+    (item) => item && typeof item === "object" && typeof item.path === "string" && item.path.length > 0,
+  );
+}
+
+function sanitizeSession(sessionKey, raw) {
+  const base = createEmptySession(sessionKey);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return base;
   }
 
-  if (raw.viewerPanes && typeof raw.viewerPanes === "object" && !Array.isArray(raw.viewerPanes)) {
-    for (const [tabId, paneId] of Object.entries(raw.viewerPanes)) {
-      if (typeof tabId === "string" && typeof paneId === "string" && tabId && paneId) {
-        base.viewerPanes[tabId] = paneId;
-      }
-    }
+  base.agentSessionId =
+    typeof raw.agentSessionId === "string" && raw.agentSessionId.trim() !== ""
+      ? raw.agentSessionId
+      : null;
+  base.agent = typeof raw.agent === "string" && raw.agent.trim() !== "" ? raw.agent : null;
+  base.tabId = typeof raw.tabId === "string" && raw.tabId.trim() !== "" ? raw.tabId : null;
+  base.sourcePaneId =
+    typeof raw.sourcePaneId === "string" && raw.sourcePaneId.trim() !== ""
+      ? raw.sourcePaneId
+      : null;
+  base.viewerPaneId =
+    typeof raw.viewerPaneId === "string" && raw.viewerPaneId.trim() !== ""
+      ? raw.viewerPaneId
+      : null;
+
+  if (Array.isArray(raw.roots)) {
+    base.roots = [...new Set(raw.roots.filter((r) => typeof r === "string" && r.length > 0))];
   }
 
   if (raw.knownFiles && typeof raw.knownFiles === "object" && !Array.isArray(raw.knownFiles)) {
@@ -76,23 +127,46 @@ function sanitizeState(raw) {
   }
 
   if (Array.isArray(raw.seededRoots)) {
-    base.seededRoots = [...new Set(raw.seededRoots.filter((r) => typeof r === "string" && r.length > 0))];
+    base.seededRoots = [
+      ...new Set(raw.seededRoots.filter((r) => typeof r === "string" && r.length > 0)),
+    ];
   }
 
-  if (Array.isArray(raw.watchedRoots)) {
-    base.watchedRoots = [...new Set(raw.watchedRoots.filter((r) => typeof r === "string" && r.length > 0))];
-  }
-
-  if (Array.isArray(raw.history)) {
-    base.history = raw.history.filter(
-      (item) => item && typeof item === "object" && typeof item.path === "string" && item.path.length > 0,
-    );
-  }
+  base.history = sanitizeHistoryList(raw.history);
 
   if (Number.isInteger(raw.activeIndex) && raw.activeIndex >= 0) {
     base.activeIndex = Math.min(raw.activeIndex, Math.max(0, base.history.length - 1));
   }
 
+  base.updatedAt =
+    typeof raw.updatedAt === "string" && raw.updatedAt.trim() !== ""
+      ? raw.updatedAt
+      : base.updatedAt;
+
+  return base;
+}
+
+function sanitizeState(raw) {
+  const base = createEmptyState();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return base;
+  }
+
+  // Migrate v1 flat state cleanly to v2 without losing prior history.
+  if (raw.schemaVersion !== 2 && !raw.sessions) {
+    base.globalHistory = sanitizeHistoryList(raw.history).slice(0, DEFAULT_MAX_HISTORY);
+    return base;
+  }
+
+  if (raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions)) {
+    for (const [key, session] of Object.entries(raw.sessions)) {
+      if (typeof key === "string" && key.trim() !== "") {
+        base.sessions[key] = sanitizeSession(key, session);
+      }
+    }
+  }
+
+  base.globalHistory = sanitizeHistoryList(raw.globalHistory).slice(0, DEFAULT_MAX_HISTORY);
   return base;
 }
 
@@ -216,15 +290,34 @@ export async function withStateLock(fn, options = {}) {
   }
 }
 
-export function upsertHistoryEntry(state, entry, options = {}) {
-  const maxHistory = options.maxHistory ?? 50;
+export function getOrCreateSession(state, sessionKey, meta = {}) {
+  const key = String(sessionKey);
+  if (!state.sessions || typeof state.sessions !== "object") {
+    state.sessions = {};
+  }
+  let session = state.sessions[key];
+  if (!session) {
+    session = createEmptySession(key, meta);
+    state.sessions[key] = session;
+  } else {
+    if (meta.agentSessionId) session.agentSessionId = String(meta.agentSessionId);
+    if (meta.agent) session.agent = String(meta.agent);
+    if (meta.tabId) session.tabId = String(meta.tabId);
+    if (meta.sourcePaneId) session.sourcePaneId = String(meta.sourcePaneId);
+    session.updatedAt = meta.updatedAt ?? new Date().toISOString();
+  }
+  return session;
+}
+
+function upsertIntoHistoryArray(history, entry, options = {}) {
+  const maxHistory = options.maxHistory ?? DEFAULT_MAX_HISTORY;
   const platform = options.platform ?? process.platform;
   const targetKey = normalizePathKey(entry.path, platform);
   if (!targetKey) {
-    return state;
+    return history;
   }
 
-  const filtered = state.history.filter(
+  const filtered = history.filter(
     (item) => normalizePathKey(item.path, platform) !== targetKey,
   );
 
@@ -235,50 +328,108 @@ export function upsertHistoryEntry(state, entry, options = {}) {
     mtimeMs: Number.isFinite(entry.mtimeMs) ? entry.mtimeMs : Date.now(),
     sourcePaneId: entry.sourcePaneId ?? null,
     agent: entry.agent ?? null,
+    sessionKey: entry.sessionKey ?? null,
   };
 
-  state.history = [normalizedEntry, ...filtered].slice(0, maxHistory);
+  return [normalizedEntry, ...filtered].slice(0, maxHistory);
+}
+
+export function upsertSessionHistoryEntry(session, entry, options = {}) {
+  session.history = upsertIntoHistoryArray(
+    session.history ?? [],
+    { ...entry, sessionKey: entry.sessionKey ?? session.sessionKey ?? null },
+    options,
+  );
+  return session;
+}
+
+export function upsertGlobalHistoryEntry(state, entry, options = {}) {
+  state.globalHistory = upsertIntoHistoryArray(state.globalHistory ?? [], entry, options);
   return state;
 }
 
-export function addWatchedRoot(state, rootPath, options = {}) {
+export function addSessionRoot(session, rootPath, options = {}) {
   const platform = options.platform ?? process.platform;
   if (typeof rootPath !== "string" || rootPath.trim() === "") {
     return false;
   }
   const resolved = path.resolve(rootPath);
   const key = normalizePathKey(resolved, platform);
-  const exists = state.watchedRoots.some(
+  const exists = (session.roots ?? []).some(
     (existing) => normalizePathKey(existing, platform) === key,
   );
   if (exists) {
     return false;
   }
-  state.watchedRoots.push(resolved);
+  if (!Array.isArray(session.roots)) {
+    session.roots = [];
+  }
+  session.roots.push(resolved);
   return true;
 }
 
-export function removeViewerPaneByPaneId(state, paneId) {
+export function findViewerPaneIds(state) {
+  const ids = new Set();
+  for (const session of Object.values(state.sessions ?? {})) {
+    if (session?.viewerPaneId) {
+      ids.add(session.viewerPaneId);
+    }
+  }
+  return [...ids];
+}
+
+export function clearViewerPaneByPaneId(state, paneId) {
   if (!paneId || typeof paneId !== "string") {
     return false;
   }
-  let removed = false;
-  for (const [tabId, currentPaneId] of Object.entries(state.viewerPanes)) {
-    if (currentPaneId === paneId) {
-      delete state.viewerPanes[tabId];
-      removed = true;
+  let cleared = false;
+  for (const session of Object.values(state.sessions ?? {})) {
+    if (session?.viewerPaneId === paneId) {
+      session.viewerPaneId = null;
+      cleared = true;
     }
   }
-  return removed;
+  return cleared;
 }
 
-export function removeViewerPaneByTabId(state, tabId) {
+export function clearViewerPaneByTabId(state, tabId) {
   if (!tabId || typeof tabId !== "string") {
     return false;
   }
-  if (Object.prototype.hasOwnProperty.call(state.viewerPanes, tabId)) {
-    delete state.viewerPanes[tabId];
-    return true;
+  let cleared = false;
+  for (const session of Object.values(state.sessions ?? {})) {
+    if (session?.tabId === tabId && session.viewerPaneId) {
+      session.viewerPaneId = null;
+      cleared = true;
+    }
   }
-  return false;
+  return cleared;
+}
+
+export function pruneStaleSessions(state, maxSessions = DEFAULT_MAX_SESSIONS) {
+  const entries = Object.entries(state.sessions ?? {});
+  if (entries.length <= maxSessions) {
+    return false;
+  }
+
+  const active = entries.filter(([, s]) => Boolean(s?.viewerPaneId));
+  const inactive = entries
+    .filter(([, s]) => !s?.viewerPaneId)
+    .sort(([, a], [, b]) => {
+      const aTime = Date.parse(a?.updatedAt || "") || 0;
+      const bTime = Date.parse(b?.updatedAt || "") || 0;
+      return bTime - aTime;
+    });
+
+  const keepBudget = Math.max(0, maxSessions - active.length);
+  const kept = new Map([...active, ...inactive.slice(0, keepBudget)]);
+
+  let pruned = false;
+  for (const key of Object.keys(state.sessions)) {
+    if (!kept.has(key)) {
+      delete state.sessions[key];
+      pruned = true;
+    }
+  }
+  return pruned;
 }

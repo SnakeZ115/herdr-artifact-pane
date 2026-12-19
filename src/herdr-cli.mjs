@@ -44,6 +44,7 @@ function runHerdr(args, options = {}) {
 export function buildOpenViewerArgs({
   targetPaneId,
   tabId,
+  sessionKey,
   focus = false,
   pluginId = DEFAULT_PLUGIN_ID,
   entrypoint = DEFAULT_ENTRYPOINT,
@@ -68,6 +69,10 @@ export function buildOpenViewerArgs({
   }
 
   args.push(focus ? "--focus" : "--no-focus");
+
+  if (sessionKey) {
+    args.push("--env", `HERDR_ARTIFACT_SESSION_KEY=${sessionKey}`);
+  }
 
   if (tabId) {
     args.push("--env", `HERDR_ARTIFACT_TAB_ID=${tabId}`);
@@ -109,6 +114,7 @@ export function focusPane(paneId, options = {}) {
 export function openViewerSplit({
   targetPaneId,
   tabId,
+  sessionKey,
   focus = false,
   pluginId = DEFAULT_PLUGIN_ID,
   entrypoint = DEFAULT_ENTRYPOINT,
@@ -117,6 +123,7 @@ export function openViewerSplit({
   const args = buildOpenViewerArgs({
     targetPaneId,
     tabId,
+    sessionKey,
     focus,
     pluginId,
     entrypoint,
