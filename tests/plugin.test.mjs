@@ -437,6 +437,61 @@ describe("scanner", () => {
       [path.resolve(ownPlan)],
     );
   });
+
+  it("scopeGlobalPatternForSession skips unscoped antigravity brain patterns when agentSessionId is missing or invalid", () => {
+    const agyWithoutSession = createEmptySession("pane:w19:p1", {
+      agent: "agy",
+      agentSessionId: null,
+      sourcePaneId: "w19:p1",
+    });
+    assert.equal(
+      scopeGlobalPatternForSession(
+        "~/.gemini/antigravity-cli/brain/**/implementation_plan.md",
+        agyWithoutSession,
+      ),
+      null,
+    );
+
+    const agyInvalidSession = createEmptySession("session:agy:../escape", {
+      agent: "agy",
+      agentSessionId: "../escape",
+    });
+    assert.equal(
+      scopeGlobalPatternForSession(
+        "~/.gemini/antigravity-cli/brain/**/implementation_plan.md",
+        agyInvalidSession,
+      ),
+      null,
+    );
+
+    // End-to-end scan verification: pane fallback without agentSessionId must not pull old brain sessions.
+    const homeDir = makeTempDir("scanner-no-session-home-");
+    const workspaceDir = makeTempDir("scanner-no-session-ws-");
+    const now = 1_700_000_260_000;
+
+    const foreignBrainPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "old-uuid-1",
+      "implementation_plan.md",
+    );
+    const localPlan = path.join(workspaceDir, "plans", "local-plan.md");
+
+    writeFileWithMtime(foreignBrainPlan, "# Foreign Brain Plan\n", now);
+    writeFileWithMtime(localPlan, "# Local Workspace Plan\n", now);
+
+    agyWithoutSession.roots.push(workspaceDir);
+    const result = scanArtifacts(agyWithoutSession, DEFAULT_CONFIG, { now, homeDir });
+
+    assert.equal(result.changed, true);
+    assert.deepEqual(
+      agyWithoutSession.history.map((e) => e.path),
+      [path.resolve(localPlan)],
+    );
+    assert.equal(Object.keys(agyWithoutSession.knownFiles).length, 1);
+  });
 });
 
 describe("hook", () => {
