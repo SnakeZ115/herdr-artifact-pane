@@ -95,12 +95,11 @@ export function scopeGlobalPatternForSession(pattern, session) {
     if (agent && agent !== "agy" && agent !== "gemini") {
       return null;
     }
-    if (agentSessionId) {
-      if (!isValidSessionId(agentSessionId)) {
-        return null;
-      }
-      return normalized.replace("/brain/**/", `/brain/${agentSessionId}/`);
+    // Never scan the entire multi-session brain directory when no valid session ID is known.
+    if (!agentSessionId || !isValidSessionId(agentSessionId)) {
+      return null;
     }
+    return normalized.replace("/brain/**/", `/brain/${agentSessionId}/`);
   }
 
   if (normalized.includes(".claude/plans/")) {
