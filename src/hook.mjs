@@ -47,8 +47,16 @@ export async function handleHook(options = {}) {
 
   const eventName = env.HERDR_PLUGIN_EVENT || "";
   const isManualAction = argv.includes("--open-latest");
+  const isCloseEvent = eventName === "pane.closed" || eventName === "tab.closed";
   const context = readPluginContext(env);
   const event = readPluginEvent(env);
+
+  const rawSourcePaneId =
+    event?.data?.pane_id ?? event?.pane_id ?? context?.focused_pane_id ?? null;
+  const sourcePaneId = rawSourcePaneId != null ? String(rawSourcePaneId) : null;
+
+  // Query external CLI outside the state lock to avoid blocking concurrent hooks.
+  const paneInfo = !isCloseEvent && sourcePaneId ? cli.getPane(sourcePaneId, { env }) : null;
 
   return withStateLock(
     async () => {
@@ -76,10 +84,6 @@ export async function handleHook(options = {}) {
         return { action: "tab.closed", removed, tabId: closedTabId };
       }
 
-      const rawSourcePaneId =
-        event?.data?.pane_id ?? event?.pane_id ?? context?.focused_pane_id ?? null;
-      const sourcePaneId = rawSourcePaneId != null ? String(rawSourcePaneId) : null;
-
       if (sourcePaneId && findViewerPaneIds(state).includes(sourcePaneId)) {
         if (isManualAction) {
           cli.focusPane(sourcePaneId, { env });
@@ -87,8 +91,6 @@ export async function handleHook(options = {}) {
         }
         return { action: "ignored_viewer_pane", paneId: sourcePaneId };
       }
-
-      const paneInfo = sourcePaneId ? cli.getPane(sourcePaneId, { env }) : null;
 
       const rawAgentSessionId =
         paneInfo?.agent_session?.value ?? event?.data?.agent_session?.value ?? null;
@@ -200,8 +202,20 @@ const isMain =
   normalizePathKey(process.argv[1]) === normalizePathKey(fileURLToPath(import.meta.url));
 
 if (isMain) {
-  handleHook().catch((err) => {
-    process.stderr.write(`[artifact-pane] hook error: ${err?.message || err}\n`);
-    process.exitCode = 1;
-  });
+  const startedAt = Date.now();
+  handleHook()
+    .then((result) => {
+      const elapsedMs = Date.now() - startedAt;
+      const action = result?.action ?? "unknown";
+      const sessionKey = result?.sessionKey ?? "-";
+      const changed = Boolean(result?.scanResult?.changed);
+      const artifacts = result?.scanResult?.session?.history?.length ?? 0;
+      process.stdout.write(
+        `[artifact-pane] action=${action} session=${sessionKey} changed=${changed} artifacts=${artifacts} elapsedMs=${elapsedMs}\n`,
+      );
+    })
+    .catch((err) => {
+      process.stderr.write(`[artifact-pane] hook error: ${err?.message || err}\n`);
+      process.exitCode = 1;
+    });
 }
