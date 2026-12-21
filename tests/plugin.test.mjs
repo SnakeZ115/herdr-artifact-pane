@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { DEFAULT_CONFIG } from "../src/config.mjs";
+import { CONFIG_VERSION, DEFAULT_CONFIG, loadConfig } from "../src/config.mjs";
 import {
   buildSessionKey,
   createEmptySession,
@@ -62,6 +62,62 @@ afterEach(() => {
     const dir = tempDirs.pop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("config", () => {
+  it("migrates legacy v1 config.json to v2 by adding new default globalPatterns and excludeDirs while keeping user entries", () => {
+    const configDir = makeTempDir("config-migrate-v1-");
+    const legacyConfig = {
+      relativePatterns: ["plans/**/*.md", "custom-notes/**/*.md"],
+      globalPatterns: [
+        "~/.gemini/antigravity-cli/brain/**/implementation_plan.md",
+        "~/.gemini/antigravity-cli/brain/**/walkthrough.md",
+        "~/.claude/plans/**/*.md",
+        "~/my-custom-plans/*.md",
+      ],
+      excludeDirs: ["node_modules", ".git", "custom_skip"],
+      maxHistory: 30,
+      freshnessWindowMs: 15000,
+      pollIntervalMs: 2000,
+      maxScanDepth: 6,
+    };
+    const configPath = path.join(configDir, "config.json");
+    fs.writeFileSync(configPath, JSON.stringify(legacyConfig, null, 2), "utf8");
+
+    const loaded = loadConfig({ configDir });
+    assert.equal(loaded.configVersion, CONFIG_VERSION);
+    assert.equal(loaded.globalPatterns.includes("~/.gemini/antigravity-cli/brain/*/*.md"), true);
+    assert.equal(loaded.globalPatterns.includes("~/my-custom-plans/*.md"), true);
+    assert.equal(loaded.excludeDirs.includes("AppData"), true);
+    assert.equal(loaded.excludeDirs.includes(".system_generated"), true);
+    assert.equal(loaded.excludeDirs.includes("custom_skip"), true);
+    assert.equal(loaded.maxHistory, 30);
+
+    // Persisted on disk with configVersion: 2.
+    const persisted = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    assert.equal(persisted.configVersion, CONFIG_VERSION);
+    assert.equal(persisted.globalPatterns.includes("~/.gemini/antigravity-cli/brain/*/*.md"), true);
+  });
+
+  it("respects intentional user removals on already-migrated v2 config.json", () => {
+    const configDir = makeTempDir("config-v2-respect-");
+    const v2Config = {
+      configVersion: CONFIG_VERSION,
+      relativePatterns: ["plans/**/*.md"],
+      globalPatterns: ["~/.claude/plans/**/*.md"],
+      excludeDirs: ["node_modules", ".git"],
+      maxHistory: 50,
+      freshnessWindowMs: 15000,
+      pollIntervalMs: 2000,
+      maxScanDepth: 6,
+    };
+    fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify(v2Config, null, 2), "utf8");
+
+    const loaded = loadConfig({ configDir });
+    assert.equal(loaded.configVersion, CONFIG_VERSION);
+    assert.deepEqual(loaded.globalPatterns, ["~/.claude/plans/**/*.md"]);
+    assert.deepEqual(loaded.excludeDirs, ["node_modules", ".git"]);
+  });
 });
 
 describe("state", () => {
@@ -443,6 +499,8 @@ describe("scanner", () => {
       agent: "agy",
       agentSessionId: null,
       sourcePaneId: "w19:p1",
+      createdAt: new Date(1_700_000_260_000).toISOString(),
+      updatedAt: new Date(1_700_000_260_000).toISOString(),
     });
     assert.equal(
       scopeGlobalPatternForSession(
@@ -479,7 +537,7 @@ describe("scanner", () => {
     );
     const localPlan = path.join(workspaceDir, "plans", "local-plan.md");
 
-    writeFileWithMtime(foreignBrainPlan, "# Foreign Brain Plan\n", now);
+    writeFileWithMtime(foreignBrainPlan, "# Foreign Brain Plan\n", now - 60_000);
     writeFileWithMtime(localPlan, "# Local Workspace Plan\n", now);
 
     agyWithoutSession.roots.push(workspaceDir);
@@ -491,6 +549,240 @@ describe("scanner", () => {
       [path.resolve(localPlan)],
     );
     assert.equal(Object.keys(agyWithoutSession.knownFiles).length, 1);
+  });
+
+  it("prunes unrelated directories during relative scanning while preserving **/ deep globs", (t) => {
+    const root = makeTempDir("scanner-prune-");
+    const homeDir = makeTempDir("scanner-prune-home-");
+    const now = 1_700_000_270_000;
+
+    const plansFile = path.join(root, "Plans", "nested", "deep", "feature.md");
+    const docsPlansFile = path.join(root, "docs", "plans", "roadmap.md");
+    const rootPlanFile = path.join(root, "my-plan.md");
+    const unrelatedFile = path.join(root, "unrelated", "sub", "my-plan.md");
+    const docsOtherFile = path.join(root, "docs", "api", "my-plan.md");
+
+    writeFileWithMtime(plansFile, "# Feature Plan\n", now);
+    writeFileWithMtime(docsPlansFile, "# Docs Roadmap\n", now);
+    writeFileWithMtime(rootPlanFile, "# Root Plan\n", now);
+    writeFileWithMtime(unrelatedFile, "# Unrelated Deep Plan\n", now);
+    writeFileWithMtime(docsOtherFile, "# Docs API Plan\n", now);
+
+    const visitedDirs = [];
+    const origReaddirSync = fs.readdirSync;
+    t.mock.method(fs, "readdirSync", (dirPath, ...rest) => {
+      visitedDirs.push(path.resolve(String(dirPath)));
+      return origReaddirSync.call(fs, dirPath, ...rest);
+    });
+
+    const session = createEmptySession("pane:w2:p1");
+    session.roots.push(root);
+    const config = {
+      ...DEFAULT_CONFIG,
+      globalPatterns: [],
+      freshnessWindowMs: 15_000,
+    };
+
+    const result = scanArtifacts(session, config, { now, homeDir, platform: "win32" });
+    const detectedPaths = result.detected.map((d) => d.path).sort();
+    assert.deepEqual(
+      detectedPaths,
+      [path.resolve(docsPlansFile), path.resolve(rootPlanFile), path.resolve(plansFile)].sort(),
+    );
+
+    // Prove unrelated/ and docs/api/ were genuinely pruned (never passed to readdirSync).
+    assert.equal(visitedDirs.includes(path.resolve(path.join(root, "unrelated"))), false);
+    assert.equal(visitedDirs.includes(path.resolve(path.join(root, "docs", "api"))), false);
+    assert.equal(visitedDirs.includes(path.resolve(path.join(root, "Plans", "nested", "deep"))), true);
+  });
+
+  it("scopes brain/*/*.md to the active session and ignores .system_generated and scratch", () => {
+    const agySession = createEmptySession("session:agy:uuid-custom", {
+      agent: "agy",
+      agentSessionId: "uuid-custom",
+    });
+
+    assert.equal(
+      scopeGlobalPatternForSession("~/.gemini/antigravity-cli/brain/*/*.md", agySession),
+      "~/.gemini/antigravity-cli/brain/uuid-custom/*.md",
+    );
+
+    const homeDir = makeTempDir("scanner-brain-wildcard-");
+    const now = 1_700_000_280_000;
+
+    const customPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "uuid-custom",
+      "auth_plan.md",
+    );
+    const scratchDoc = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "uuid-custom",
+      "scratch",
+      "notes.md",
+    );
+    const sysDoc = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "uuid-custom",
+      ".system_generated",
+      "internal.md",
+    );
+    const otherSessionDoc = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "uuid-other",
+      "auth_plan.md",
+    );
+
+    writeFileWithMtime(customPlan, "# Auth Plan\n", now);
+    writeFileWithMtime(scratchDoc, "# Scratch\n", now);
+    writeFileWithMtime(sysDoc, "# Internal\n", now);
+    writeFileWithMtime(otherSessionDoc, "# Other Session\n", now);
+
+    const result = scanArtifacts(agySession, DEFAULT_CONFIG, { now, homeDir });
+    assert.equal(result.changed, true);
+    assert.deepEqual(
+      agySession.history.map((e) => e.path),
+      [path.resolve(customPlan)],
+    );
+  });
+
+  it("treats session-scoped brain artifacts created after session.createdAt as fresh even past freshnessWindowMs", () => {
+    const homeDir = makeTempDir("scanner-session-fresh-");
+    const sessionStartMs = 1_700_000_300_000;
+    const planMtimeMs = sessionStartMs + 5_000;
+    const delayedScanNow = sessionStartMs + 30_000; // 25s after plan creation (> 15s freshnessWindowMs)
+
+    const session = createEmptySession("session:agy:uuid-delayed", {
+      agent: "agy",
+      agentSessionId: "uuid-delayed",
+      createdAt: new Date(sessionStartMs).toISOString(),
+      updatedAt: new Date(sessionStartMs).toISOString(),
+    });
+
+    const newPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "uuid-delayed",
+      "implementation_plan.md",
+    );
+    writeFileWithMtime(newPlan, "# Delayed Session Plan\n", planMtimeMs);
+
+    const result = scanArtifacts(session, DEFAULT_CONFIG, { now: delayedScanNow, homeDir });
+    assert.equal(result.changed, true);
+    assert.equal(result.detected.length, 1);
+    assert.equal(result.detected[0].title, "Delayed Session Plan");
+
+    // Pre-existing artifact from long before session.createdAt remains silent baseline.
+    const oldSession = createEmptySession("session:agy:uuid-old", {
+      agent: "agy",
+      agentSessionId: "uuid-old",
+      createdAt: new Date(sessionStartMs).toISOString(),
+      updatedAt: new Date(sessionStartMs).toISOString(),
+    });
+    const legacyPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "uuid-old",
+      "implementation_plan.md",
+    );
+    writeFileWithMtime(legacyPlan, "# Old Plan\n", sessionStartMs - 120_000);
+
+    const oldResult = scanArtifacts(oldSession, DEFAULT_CONFIG, { now: delayedScanNow, homeDir });
+    assert.equal(oldResult.changed, false);
+    assert.equal(oldSession.history.length, 1);
+
+    // Non-session-scoped workspace root past freshnessWindowMs stays silent baseline even if mtime > createdAt.
+    const workspaceRoot = makeTempDir("scanner-ws-baseline-");
+    const wsSession = createEmptySession("pane:w3:p1", {
+      createdAt: new Date(sessionStartMs).toISOString(),
+      updatedAt: new Date(sessionStartMs).toISOString(),
+    });
+    wsSession.roots.push(workspaceRoot);
+    writeFileWithMtime(path.join(workspaceRoot, "plans", "ws-plan.md"), "# WS Plan\n", planMtimeMs);
+
+    const wsResult = scanArtifacts(
+      wsSession,
+      { ...DEFAULT_CONFIG, globalPatterns: [] },
+      { now: delayedScanNow, homeDir },
+    );
+    assert.equal(wsResult.changed, false);
+    assert.equal(wsSession.history.length, 1);
+  });
+
+  it("infers and binds agentSessionId from a fresh brain artifact when Herdr omits agent_session", () => {
+    const homeDir = makeTempDir("scanner-infer-home-");
+    const sessionStartMs = 1_700_000_400_000;
+    const now = sessionStartMs + 10_000;
+
+    const oldPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "old-uuid-1",
+      "implementation_plan.md",
+    );
+    const claimedPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "claimed-uuid-2",
+      "implementation_plan.md",
+    );
+    const ownPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "fresh-uuid-3",
+      "implementation_plan.md",
+    );
+
+    writeFileWithMtime(oldPlan, "# Old Conversation\n", sessionStartMs - 120_000);
+    writeFileWithMtime(claimedPlan, "# Claimed By Another Pane\n", now);
+    writeFileWithMtime(ownPlan, "# My New Plan\n", sessionStartMs + 4_000);
+
+    const state = createEmptyState();
+    state.sessions["pane:w1:p2"] = createEmptySession("pane:w1:p2", {
+      agent: "agy",
+      agentSessionId: "claimed-uuid-2",
+      createdAt: new Date(sessionStartMs).toISOString(),
+    });
+    const session = createEmptySession("pane:w1:p4", {
+      agent: "agy",
+      agentSessionId: null,
+      sourcePaneId: "w1:p4",
+      createdAt: new Date(sessionStartMs).toISOString(),
+      updatedAt: new Date(sessionStartMs).toISOString(),
+    });
+    state.sessions["pane:w1:p4"] = session;
+
+    const result = scanArtifacts(session, DEFAULT_CONFIG, { now, homeDir, state });
+
+    assert.equal(session.agentSessionId, "fresh-uuid-3");
+    assert.equal(result.changed, true);
+    assert.deepEqual(
+      session.history.map((e) => e.path),
+      [path.resolve(ownPlan)],
+    );
+    assert.equal(Object.keys(session.knownFiles).length, 1);
   });
 });
 
@@ -953,6 +1245,42 @@ describe("hook", () => {
     assert.equal(manualRes.action, "opened_viewer");
     assert.equal(openPayloads.length, 2);
     assert.equal(openPayloads[1].focus, true);
+  });
+
+  it("invokes cli.getPane before acquiring state.lock to minimize lock contention", async () => {
+    const { stateDir, configDir, workspaceDir, homeDir } = setupHookSandbox();
+    const lockPath = path.join(stateDir, "state.lock");
+    let lockExistedDuringGetPane = null;
+
+    await handleHook({
+      argv: [],
+      now: 1_700_000_600_000,
+      stateDir,
+      configDir,
+      homeDir,
+      env: {
+        HERDR_PLUGIN_EVENT: "pane.agent_status_changed",
+        HERDR_PLUGIN_CONTEXT_JSON: JSON.stringify({ tab_id: "w1:t1", focused_pane_id: "w1:p1" }),
+        HERDR_PLUGIN_EVENT_JSON: JSON.stringify({ data: { pane_id: "w1:p1", tab_id: "w1:t1" } }),
+      },
+      cli: {
+        getPane: () => {
+          lockExistedDuringGetPane = fs.existsSync(lockPath);
+          return {
+            pane_id: "w1:p1",
+            tab_id: "w1:t1",
+            cwd: workspaceDir,
+            agent: "agy",
+            agent_session: { value: "sess-lock-test" },
+          };
+        },
+        focusPane: () => true,
+        openViewerSplit: () => ({ paneId: "w1:v1", tabId: "w1:t1" }),
+      },
+    });
+
+    assert.equal(lockExistedDuringGetPane, false);
+    assert.equal(fs.existsSync(lockPath), false);
   });
 });
 

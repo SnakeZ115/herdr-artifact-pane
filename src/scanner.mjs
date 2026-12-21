@@ -99,7 +99,16 @@ export function scopeGlobalPatternForSession(pattern, session) {
     if (!agentSessionId || !isValidSessionId(agentSessionId)) {
       return null;
     }
-    return normalized.replace("/brain/**/", `/brain/${agentSessionId}/`);
+    if (normalized.includes("/brain/**/")) {
+      return normalized.replace("/brain/**/", `/brain/${agentSessionId}/`);
+    }
+    if (normalized.includes("/brain/*/")) {
+      return normalized.replace("/brain/*/", `/brain/${agentSessionId}/`);
+    }
+    if (normalized.endsWith("/brain/**")) {
+      return `${normalized.slice(0, -2)}${agentSessionId}/**`;
+    }
+    return normalized;
   }
 
   if (normalized.includes(".claude/plans/")) {
@@ -109,6 +118,84 @@ export function scopeGlobalPatternForSession(pattern, session) {
   }
 
   return pattern;
+}
+
+export function inferAntigravitySessionId(
+  session,
+  { homeDir = os.homedir(), now = Date.now(), freshnessWindowMs = 15000, state = null } = {},
+) {
+  const agent = session?.agent ? String(session.agent).toLowerCase() : null;
+  if (agent !== "agy" && agent !== "gemini") {
+    return null;
+  }
+  if (session?.agentSessionId) {
+    return session.agentSessionId;
+  }
+
+  const brainDir = path.join(homeDir, ".gemini", "antigravity-cli", "brain");
+  let entries;
+  try {
+    entries = fs.readdirSync(brainDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  const claimedIds = new Set();
+  if (state?.sessions && typeof state.sessions === "object") {
+    for (const [key, other] of Object.entries(state.sessions)) {
+      if (key !== session.sessionKey && other?.agentSessionId) {
+        claimedIds.add(String(other.agentSessionId));
+      }
+    }
+  }
+
+  const sessionCreatedAtMs = Date.parse(session.createdAt || "");
+  let bestSessionId = null;
+  let bestMtimeMs = -1;
+
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) {
+      continue;
+    }
+    const candidateId = entry.name;
+    if (!isValidSessionId(candidateId) || claimedIds.has(candidateId)) {
+      continue;
+    }
+
+    const candidateDir = path.join(brainDir, candidateId);
+    let files;
+    try {
+      files = fs.readdirSync(candidateDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const file of files) {
+      if (!file.isFile() || file.isSymbolicLink() || !file.name.toLowerCase().endsWith(".md")) {
+        continue;
+      }
+      let mtimeMs;
+      try {
+        mtimeMs = fs.statSync(path.join(candidateDir, file.name)).mtimeMs;
+      } catch {
+        continue;
+      }
+
+      if (mtimeMs > now + 5000) {
+        continue;
+      }
+      const withinFreshnessWindow = now - mtimeMs <= freshnessWindowMs;
+      const createdAfterSessionStart =
+        Number.isFinite(sessionCreatedAtMs) && mtimeMs >= sessionCreatedAtMs - 5000;
+
+      if ((withinFreshnessWindow || createdAfterSessionStart) && mtimeMs > bestMtimeMs) {
+        bestMtimeMs = mtimeMs;
+        bestSessionId = candidateId;
+      }
+    }
+  }
+
+  return bestSessionId;
 }
 
 export function extractMarkdownTitle(filePath) {
@@ -150,10 +237,42 @@ export function extractMarkdownTitle(filePath) {
   return path.basename(filePath);
 }
 
-function walkMatchingFiles(rootDir, matchers, { excludeSet, maxScanDepth, platform }) {
+function compilePattern(pattern, { caseInsensitive = process.platform === "win32" } = {}) {
+  const normalized = String(pattern).replace(/\\/g, "/").replace(/^\/+/, "");
+  const segments = normalized.split("/").filter((seg) => seg.length > 0);
+  const segmentRegexes = segments.map((seg) =>
+    seg === "**" ? null : globToRegExp(seg, { caseInsensitive }),
+  );
+  return {
+    regex: globToRegExp(normalized, { caseInsensitive }),
+    segments,
+    segmentRegexes,
+  };
+}
+
+function canDirectoryMatchPattern(dirSegments, compiled) {
+  const { segments, segmentRegexes } = compiled;
+  for (let i = 0; i < dirSegments.length; i += 1) {
+    if (i >= segments.length) {
+      return false;
+    }
+    if (segments[i] === "**") {
+      return true;
+    }
+    if (i >= segments.length - 1) {
+      return false;
+    }
+    if (!segmentRegexes[i].test(dirSegments[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function walkMatchingFiles(rootDir, compiledPatterns, { excludeSet, maxScanDepth, platform }) {
   const results = [];
 
-  function walk(currentDir, relativePrefix, depth) {
+  function walk(currentDir, relativePrefix, dirSegments, depth) {
     if (depth > maxScanDepth) {
       return;
     }
@@ -178,12 +297,16 @@ function walkMatchingFiles(rootDir, matchers, { excludeSet, maxScanDepth, platfo
         if (excludeSet.has(nameKey)) {
           continue;
         }
-        walk(fullPath, relPath, depth + 1);
+        const nextSegments = [...dirSegments, entry.name];
+        if (!compiledPatterns.some((cp) => canDirectoryMatchPattern(nextSegments, cp))) {
+          continue;
+        }
+        walk(fullPath, relPath, nextSegments, depth + 1);
       } else if (entry.isFile()) {
         if (!entry.name.toLowerCase().endsWith(".md")) {
           continue;
         }
-        if (matchers.some((rx) => rx.test(relPath))) {
+        if (compiledPatterns.some((cp) => cp.regex.test(relPath))) {
           try {
             const stat = fs.statSync(fullPath);
             results.push({
@@ -198,14 +321,14 @@ function walkMatchingFiles(rootDir, matchers, { excludeSet, maxScanDepth, platfo
     }
   }
 
-  walk(rootDir, "", 0);
+  walk(rootDir, "", [], 0);
   return results;
 }
 
 function buildScanTargets(session, config, { homeDir, platform }) {
   const targetsByKey = new Map();
 
-  function addTarget(dirPath, patterns) {
+  function addTarget(dirPath, patterns, { isSessionScoped = false } = {}) {
     if (!dirPath || !fs.existsSync(dirPath)) {
       return;
     }
@@ -220,9 +343,17 @@ function buildScanTargets(session, config, { homeDir, platform }) {
     const resolved = path.resolve(dirPath);
     const key = normalizePathKey(resolved, platform);
     if (!targetsByKey.has(key)) {
-      targetsByKey.set(key, { rootDir: resolved, rootKey: key, patterns: new Set() });
+      targetsByKey.set(key, {
+        rootDir: resolved,
+        rootKey: key,
+        patterns: new Set(),
+        isSessionScoped: false,
+      });
     }
     const target = targetsByKey.get(key);
+    if (isSessionScoped) {
+      target.isSessionScoped = true;
+    }
     for (const pattern of patterns) {
       target.patterns.add(pattern);
     }
@@ -237,9 +368,12 @@ function buildScanTargets(session, config, { homeDir, platform }) {
     if (!scoped) {
       continue;
     }
+    const isSessionScoped =
+      String(globalPattern).replace(/\\/g, "/").includes(".gemini/antigravity-cli/brain/") &&
+      Boolean(session?.agentSessionId);
     const { baseDir, relativePattern } = splitGlobalPattern(scoped, homeDir);
     if (baseDir && relativePattern) {
-      addTarget(baseDir, [relativePattern]);
+      addTarget(baseDir, [relativePattern], { isSessionScoped });
     }
   }
 
@@ -262,6 +396,18 @@ export function scanArtifacts(session, config, options = {}) {
   const maxHistory = config.maxHistory ?? 50;
   const freshnessWindowMs = config.freshnessWindowMs ?? 15000;
 
+  if (!session.agentSessionId) {
+    const inferredSessionId = inferAntigravitySessionId(session, {
+      homeDir,
+      now,
+      freshnessWindowMs,
+      state: rootState,
+    });
+    if (inferredSessionId) {
+      session.agentSessionId = inferredSessionId;
+    }
+  }
+
   const seededSet = new Set(session.seededRoots ?? []);
   const targets = buildScanTargets(session, config, { homeDir, platform });
 
@@ -270,8 +416,10 @@ export function scanArtifacts(session, config, options = {}) {
   const detected = [];
 
   for (const target of targets) {
-    const matchers = [...target.patterns].map((p) => globToRegExp(p, { caseInsensitive }));
-    const matched = walkMatchingFiles(target.rootDir, matchers, {
+    const compiledPatterns = [...target.patterns].map((p) =>
+      compilePattern(p, { caseInsensitive }),
+    );
+    const matched = walkMatchingFiles(target.rootDir, compiledPatterns, {
       excludeSet,
       maxScanDepth,
       platform,
@@ -281,6 +429,7 @@ export function scanArtifacts(session, config, options = {}) {
     matched.sort((a, b) => a.mtimeMs - b.mtimeMs);
 
     const isSeeded = seededSet.has(target.rootKey);
+    const sessionCreatedAtMs = Date.parse(session.createdAt || "");
 
     if (!isSeeded) {
       seededSet.add(target.rootKey);
@@ -305,7 +454,14 @@ export function scanArtifacts(session, config, options = {}) {
           upsertGlobalHistoryEntry(rootState, entry, { maxHistory, platform });
         }
 
-        const isFresh = now - file.mtimeMs <= freshnessWindowMs && file.mtimeMs <= now + 5000;
+        const withinFreshnessWindow =
+          now - file.mtimeMs <= freshnessWindowMs && file.mtimeMs <= now + 5000;
+        const createdAfterSessionStart =
+          target.isSessionScoped &&
+          Number.isFinite(sessionCreatedAtMs) &&
+          file.mtimeMs >= sessionCreatedAtMs - 5000 &&
+          file.mtimeMs <= now + 5000;
+        const isFresh = withinFreshnessWindow || createdAfterSessionStart;
         if (isFresh && (prevMtime === undefined || file.mtimeMs > prevMtime)) {
           changed = true;
           hasFreshArtifact = true;

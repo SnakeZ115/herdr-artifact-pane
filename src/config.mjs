@@ -2,7 +2,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+export const CONFIG_VERSION = 2;
+
+const V2_GLOBAL_PATTERN_ADDITIONS = ["~/.gemini/antigravity-cli/brain/*/*.md"];
+const V2_EXCLUDE_DIR_ADDITIONS = [
+  ".system_generated",
+  "scratch",
+  ".cache",
+  ".venv",
+  "venv",
+  "build",
+  "coverage",
+  "AppData",
+];
+
 export const DEFAULT_CONFIG = Object.freeze({
+  configVersion: CONFIG_VERSION,
   relativePatterns: [
     "plans/**/*.md",
     "artifacts/**/*.md",
@@ -15,9 +30,24 @@ export const DEFAULT_CONFIG = Object.freeze({
   globalPatterns: [
     "~/.gemini/antigravity-cli/brain/**/implementation_plan.md",
     "~/.gemini/antigravity-cli/brain/**/walkthrough.md",
+    "~/.gemini/antigravity-cli/brain/*/*.md",
     "~/.claude/plans/**/*.md",
   ],
-  excludeDirs: ["node_modules", ".git", "dist", "target", ".worktrees"],
+  excludeDirs: [
+    "node_modules",
+    ".git",
+    "dist",
+    "target",
+    ".worktrees",
+    ".system_generated",
+    "scratch",
+    ".cache",
+    ".venv",
+    "venv",
+    "build",
+    "coverage",
+    "AppData",
+  ],
   maxHistory: 50,
   freshnessWindowMs: 15000,
   pollIntervalMs: 2000,
@@ -49,11 +79,42 @@ export function getConfigPath(options = {}) {
   return path.join(configDir, "config.json");
 }
 
+function appendMissingEntries(list, additions, { normalize = (v) => v } = {}) {
+  const existing = new Set(list.map(normalize));
+  let changed = false;
+  for (const item of additions) {
+    const key = normalize(item);
+    if (!existing.has(key)) {
+      list.push(item);
+      existing.add(key);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function createDefaultConfigObject() {
+  return {
+    configVersion: CONFIG_VERSION,
+    relativePatterns: [...DEFAULT_CONFIG.relativePatterns],
+    globalPatterns: [...DEFAULT_CONFIG.globalPatterns],
+    excludeDirs: [...DEFAULT_CONFIG.excludeDirs],
+    maxHistory: DEFAULT_CONFIG.maxHistory,
+    freshnessWindowMs: DEFAULT_CONFIG.freshnessWindowMs,
+    pollIntervalMs: DEFAULT_CONFIG.pollIntervalMs,
+    maxScanDepth: DEFAULT_CONFIG.maxScanDepth,
+  };
+}
+
 function mergeConfig(raw) {
   const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   let hasMissingKeys = false;
 
+  const rawVersion =
+    Number.isInteger(source.configVersion) && source.configVersion > 0 ? source.configVersion : 1;
+
   const merged = {
+    configVersion: rawVersion,
     relativePatterns: Array.isArray(source.relativePatterns)
       ? source.relativePatterns.filter((item) => typeof item === "string" && item.trim() !== "")
       : ((hasMissingKeys = true), [...DEFAULT_CONFIG.relativePatterns]),
@@ -81,6 +142,19 @@ function mergeConfig(raw) {
         : ((hasMissingKeys = true), DEFAULT_CONFIG.maxScanDepth),
   };
 
+  // Run one-time defaults migrations so existing configs pick up new built-in locations
+  // while still respecting intentional user removals on already-migrated configs.
+  if (rawVersion < 2) {
+    appendMissingEntries(merged.globalPatterns, V2_GLOBAL_PATTERN_ADDITIONS, {
+      normalize: (p) => p.replace(/\\/g, "/"),
+    });
+    appendMissingEntries(merged.excludeDirs, V2_EXCLUDE_DIR_ADDITIONS, {
+      normalize: (d) => d.toLowerCase(),
+    });
+    merged.configVersion = CONFIG_VERSION;
+    hasMissingKeys = true;
+  }
+
   return { merged, hasMissingKeys };
 }
 
@@ -89,15 +163,7 @@ export function loadConfig(options = {}) {
   const configDir = path.dirname(configPath);
 
   if (!fs.existsSync(configPath)) {
-    const defaults = {
-      relativePatterns: [...DEFAULT_CONFIG.relativePatterns],
-      globalPatterns: [...DEFAULT_CONFIG.globalPatterns],
-      excludeDirs: [...DEFAULT_CONFIG.excludeDirs],
-      maxHistory: DEFAULT_CONFIG.maxHistory,
-      freshnessWindowMs: DEFAULT_CONFIG.freshnessWindowMs,
-      pollIntervalMs: DEFAULT_CONFIG.pollIntervalMs,
-      maxScanDepth: DEFAULT_CONFIG.maxScanDepth,
-    };
+    const defaults = createDefaultConfigObject();
     try {
       fs.mkdirSync(configDir, { recursive: true });
       fs.writeFileSync(configPath, `${JSON.stringify(defaults, null, 2)}\n`, "utf8");
@@ -111,15 +177,7 @@ export function loadConfig(options = {}) {
   try {
     parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
   } catch {
-    return {
-      relativePatterns: [...DEFAULT_CONFIG.relativePatterns],
-      globalPatterns: [...DEFAULT_CONFIG.globalPatterns],
-      excludeDirs: [...DEFAULT_CONFIG.excludeDirs],
-      maxHistory: DEFAULT_CONFIG.maxHistory,
-      freshnessWindowMs: DEFAULT_CONFIG.freshnessWindowMs,
-      pollIntervalMs: DEFAULT_CONFIG.pollIntervalMs,
-      maxScanDepth: DEFAULT_CONFIG.maxScanDepth,
-    };
+    return createDefaultConfigObject();
   }
 
   const { merged, hasMissingKeys } = mergeConfig(parsed);
