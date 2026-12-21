@@ -208,10 +208,11 @@ if (isMain) {
       const elapsedMs = Date.now() - startedAt;
       const action = result?.action ?? "unknown";
       const sessionKey = result?.sessionKey ?? "-";
+      const agentSession = result?.scanResult?.session?.agentSessionId ?? "-";
       const changed = Boolean(result?.scanResult?.changed);
       const artifacts = result?.scanResult?.session?.history?.length ?? 0;
       process.stdout.write(
-        `[artifact-pane] action=${action} session=${sessionKey} changed=${changed} artifacts=${artifacts} elapsedMs=${elapsedMs}\n`,
+        `[artifact-pane] action=${action} session=${sessionKey} agentSession=${agentSession} changed=${changed} artifacts=${artifacts} elapsedMs=${elapsedMs}\n`,
       );
     })
     .catch((err) => {
