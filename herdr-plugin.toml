@@ -1,6 +1,6 @@
 id = "local.artifact-pane"
 name = "Artifact Pane"
-version = "0.2.0"
+version = "0.2.1"
 min_herdr_version = "0.7.0"
 description = "Open agent-generated markdown artifacts in a right split pane with live reload and history"
 platforms = ["linux", "macos", "windows"]
