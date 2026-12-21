@@ -443,6 +443,8 @@ describe("scanner", () => {
       agent: "agy",
       agentSessionId: null,
       sourcePaneId: "w19:p1",
+      createdAt: new Date(1_700_000_260_000).toISOString(),
+      updatedAt: new Date(1_700_000_260_000).toISOString(),
     });
     assert.equal(
       scopeGlobalPatternForSession(
@@ -479,7 +481,7 @@ describe("scanner", () => {
     );
     const localPlan = path.join(workspaceDir, "plans", "local-plan.md");
 
-    writeFileWithMtime(foreignBrainPlan, "# Foreign Brain Plan\n", now);
+    writeFileWithMtime(foreignBrainPlan, "# Foreign Brain Plan\n", now - 60_000);
     writeFileWithMtime(localPlan, "# Local Workspace Plan\n", now);
 
     agyWithoutSession.roots.push(workspaceDir);
@@ -665,6 +667,66 @@ describe("scanner", () => {
     );
     assert.equal(wsResult.changed, false);
     assert.equal(wsSession.history.length, 1);
+  });
+
+  it("infers and binds agentSessionId from a fresh brain artifact when Herdr omits agent_session", () => {
+    const homeDir = makeTempDir("scanner-infer-home-");
+    const sessionStartMs = 1_700_000_400_000;
+    const now = sessionStartMs + 10_000;
+
+    const oldPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "old-uuid-1",
+      "implementation_plan.md",
+    );
+    const claimedPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "claimed-uuid-2",
+      "implementation_plan.md",
+    );
+    const ownPlan = path.join(
+      homeDir,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      "fresh-uuid-3",
+      "implementation_plan.md",
+    );
+
+    writeFileWithMtime(oldPlan, "# Old Conversation\n", sessionStartMs - 120_000);
+    writeFileWithMtime(claimedPlan, "# Claimed By Another Pane\n", now);
+    writeFileWithMtime(ownPlan, "# My New Plan\n", sessionStartMs + 4_000);
+
+    const state = createEmptyState();
+    state.sessions["pane:w1:p2"] = createEmptySession("pane:w1:p2", {
+      agent: "agy",
+      agentSessionId: "claimed-uuid-2",
+      createdAt: new Date(sessionStartMs).toISOString(),
+    });
+    const session = createEmptySession("pane:w1:p4", {
+      agent: "agy",
+      agentSessionId: null,
+      sourcePaneId: "w1:p4",
+      createdAt: new Date(sessionStartMs).toISOString(),
+      updatedAt: new Date(sessionStartMs).toISOString(),
+    });
+    state.sessions["pane:w1:p4"] = session;
+
+    const result = scanArtifacts(session, DEFAULT_CONFIG, { now, homeDir, state });
+
+    assert.equal(session.agentSessionId, "fresh-uuid-3");
+    assert.equal(result.changed, true);
+    assert.deepEqual(
+      session.history.map((e) => e.path),
+      [path.resolve(ownPlan)],
+    );
+    assert.equal(Object.keys(session.knownFiles).length, 1);
   });
 });
 
