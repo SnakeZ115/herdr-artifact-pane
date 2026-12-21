@@ -288,13 +288,13 @@ function createViewer() {
     const lines = [topBar];
 
     if (hasNewerNotice && currentIndex > 0) {
-      const notice = ` ${FG_YELLOW}${BOLD}[Nuevo artifact disponible — pulsa 0 o g para ir al último]${RESET}`;
+      const notice = ` ${FG_YELLOW}${BOLD}[New artifact available — press 0 or g to go to the last one]${RESET}`;
       lines.push(`${BG_BAR}${padBar(notice, columns)}${RESET}`);
     }
 
     if (showHistoryOverlay) {
       lines.push(
-        ` ${BOLD}${FG_CYAN}Historial de sesión (${total})${RESET} ${DIM}(↑/↓ elegir · Enter abrir · Esc/h cerrar)${RESET}`,
+        ` ${BOLD}${FG_CYAN}Session history (${total})${RESET} ${DIM}(↑/↓ choose · Enter open · Esc/h close)${RESET}`,
       );
       const listHeight = Math.max(1, bodyHeight - 1);
       const start = Math.max(
@@ -333,7 +333,7 @@ function createViewer() {
       renderedLines.length <= bodyHeight
         ? "100%"
         : `${Math.round(((scrollOffset + bodyHeight) / renderedLines.length) * 100)}%`;
-    const footerText = ` ${DIM}[←/→ hist · ↑/↓ scroll · h lista · r recargar · q salir]${RESET} ${DIM}${scrollPct}${RESET}`;
+    const footerText = ` ${DIM}[←/→ hist · ↑/↓ scroll · h list · r reload · q exit]${RESET} ${DIM}${scrollPct}${RESET}`;
     lines.push(`${BG_BAR}${padBar(footerText, columns)}${RESET}`);
 
     process.stdout.write(`\x1b[H${lines.map((l) => `${l}\x1b[K`).join("\n")}`);
