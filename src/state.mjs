@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const DEFAULT_LOCK_TIMEOUT_MS = 3000;
+const DEFAULT_LOCK_TIMEOUT_MS = 10000;
 const DEFAULT_STALE_LOCK_MS = 25000;
 const DEFAULT_MAX_SESSIONS = 30;
 const DEFAULT_MAX_HISTORY = 50;
@@ -60,6 +60,7 @@ export function buildSessionKey({ agent, agentSessionId, sourcePaneId, tabId } =
 }
 
 export function createEmptySession(sessionKey, meta = {}) {
+  const nowIso = meta.updatedAt ?? new Date().toISOString();
   return {
     sessionKey: String(sessionKey),
     agentSessionId: meta.agentSessionId ? String(meta.agentSessionId) : null,
@@ -72,7 +73,8 @@ export function createEmptySession(sessionKey, meta = {}) {
     seededRoots: [],
     history: [],
     activeIndex: 0,
-    updatedAt: meta.updatedAt ?? new Date().toISOString(),
+    createdAt: meta.createdAt ?? nowIso,
+    updatedAt: nowIso,
   };
 }
 
@@ -141,6 +143,11 @@ function sanitizeSession(sessionKey, raw) {
   base.updatedAt =
     typeof raw.updatedAt === "string" && raw.updatedAt.trim() !== ""
       ? raw.updatedAt
+      : base.updatedAt;
+
+  base.createdAt =
+    typeof raw.createdAt === "string" && raw.createdAt.trim() !== ""
+      ? raw.createdAt
       : base.updatedAt;
 
   return base;
