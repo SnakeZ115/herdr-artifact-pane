@@ -1,6 +1,6 @@
 {
   "name": "herdr-artifact-pane",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Open agent-generated markdown artifacts in a right split pane with live reload and history",
   "type": "module",
   "engines": {
