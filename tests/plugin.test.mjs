@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { DEFAULT_CONFIG } from "../src/config.mjs";
+import { CONFIG_VERSION, DEFAULT_CONFIG, loadConfig } from "../src/config.mjs";
 import {
   buildSessionKey,
   createEmptySession,
@@ -62,6 +62,62 @@ afterEach(() => {
     const dir = tempDirs.pop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("config", () => {
+  it("migrates legacy v1 config.json to v2 by adding new default globalPatterns and excludeDirs while keeping user entries", () => {
+    const configDir = makeTempDir("config-migrate-v1-");
+    const legacyConfig = {
+      relativePatterns: ["plans/**/*.md", "custom-notes/**/*.md"],
+      globalPatterns: [
+        "~/.gemini/antigravity-cli/brain/**/implementation_plan.md",
+        "~/.gemini/antigravity-cli/brain/**/walkthrough.md",
+        "~/.claude/plans/**/*.md",
+        "~/my-custom-plans/*.md",
+      ],
+      excludeDirs: ["node_modules", ".git", "custom_skip"],
+      maxHistory: 30,
+      freshnessWindowMs: 15000,
+      pollIntervalMs: 2000,
+      maxScanDepth: 6,
+    };
+    const configPath = path.join(configDir, "config.json");
+    fs.writeFileSync(configPath, JSON.stringify(legacyConfig, null, 2), "utf8");
+
+    const loaded = loadConfig({ configDir });
+    assert.equal(loaded.configVersion, CONFIG_VERSION);
+    assert.equal(loaded.globalPatterns.includes("~/.gemini/antigravity-cli/brain/*/*.md"), true);
+    assert.equal(loaded.globalPatterns.includes("~/my-custom-plans/*.md"), true);
+    assert.equal(loaded.excludeDirs.includes("AppData"), true);
+    assert.equal(loaded.excludeDirs.includes(".system_generated"), true);
+    assert.equal(loaded.excludeDirs.includes("custom_skip"), true);
+    assert.equal(loaded.maxHistory, 30);
+
+    // Persisted on disk with configVersion: 2.
+    const persisted = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    assert.equal(persisted.configVersion, CONFIG_VERSION);
+    assert.equal(persisted.globalPatterns.includes("~/.gemini/antigravity-cli/brain/*/*.md"), true);
+  });
+
+  it("respects intentional user removals on already-migrated v2 config.json", () => {
+    const configDir = makeTempDir("config-v2-respect-");
+    const v2Config = {
+      configVersion: CONFIG_VERSION,
+      relativePatterns: ["plans/**/*.md"],
+      globalPatterns: ["~/.claude/plans/**/*.md"],
+      excludeDirs: ["node_modules", ".git"],
+      maxHistory: 50,
+      freshnessWindowMs: 15000,
+      pollIntervalMs: 2000,
+      maxScanDepth: 6,
+    };
+    fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify(v2Config, null, 2), "utf8");
+
+    const loaded = loadConfig({ configDir });
+    assert.equal(loaded.configVersion, CONFIG_VERSION);
+    assert.deepEqual(loaded.globalPatterns, ["~/.claude/plans/**/*.md"]);
+    assert.deepEqual(loaded.excludeDirs, ["node_modules", ".git"]);
+  });
 });
 
 describe("state", () => {
