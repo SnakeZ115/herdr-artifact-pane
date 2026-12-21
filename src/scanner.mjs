@@ -120,6 +120,84 @@ export function scopeGlobalPatternForSession(pattern, session) {
   return pattern;
 }
 
+export function inferAntigravitySessionId(
+  session,
+  { homeDir = os.homedir(), now = Date.now(), freshnessWindowMs = 15000, state = null } = {},
+) {
+  const agent = session?.agent ? String(session.agent).toLowerCase() : null;
+  if (agent !== "agy" && agent !== "gemini") {
+    return null;
+  }
+  if (session?.agentSessionId) {
+    return session.agentSessionId;
+  }
+
+  const brainDir = path.join(homeDir, ".gemini", "antigravity-cli", "brain");
+  let entries;
+  try {
+    entries = fs.readdirSync(brainDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  const claimedIds = new Set();
+  if (state?.sessions && typeof state.sessions === "object") {
+    for (const [key, other] of Object.entries(state.sessions)) {
+      if (key !== session.sessionKey && other?.agentSessionId) {
+        claimedIds.add(String(other.agentSessionId));
+      }
+    }
+  }
+
+  const sessionCreatedAtMs = Date.parse(session.createdAt || "");
+  let bestSessionId = null;
+  let bestMtimeMs = -1;
+
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) {
+      continue;
+    }
+    const candidateId = entry.name;
+    if (!isValidSessionId(candidateId) || claimedIds.has(candidateId)) {
+      continue;
+    }
+
+    const candidateDir = path.join(brainDir, candidateId);
+    let files;
+    try {
+      files = fs.readdirSync(candidateDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const file of files) {
+      if (!file.isFile() || file.isSymbolicLink() || !file.name.toLowerCase().endsWith(".md")) {
+        continue;
+      }
+      let mtimeMs;
+      try {
+        mtimeMs = fs.statSync(path.join(candidateDir, file.name)).mtimeMs;
+      } catch {
+        continue;
+      }
+
+      if (mtimeMs > now + 5000) {
+        continue;
+      }
+      const withinFreshnessWindow = now - mtimeMs <= freshnessWindowMs;
+      const createdAfterSessionStart =
+        Number.isFinite(sessionCreatedAtMs) && mtimeMs >= sessionCreatedAtMs - 5000;
+
+      if ((withinFreshnessWindow || createdAfterSessionStart) && mtimeMs > bestMtimeMs) {
+        bestMtimeMs = mtimeMs;
+        bestSessionId = candidateId;
+      }
+    }
+  }
+
+  return bestSessionId;
+}
+
 export function extractMarkdownTitle(filePath) {
   let fd = null;
   try {
@@ -317,6 +395,18 @@ export function scanArtifacts(session, config, options = {}) {
   const maxScanDepth = config.maxScanDepth ?? 6;
   const maxHistory = config.maxHistory ?? 50;
   const freshnessWindowMs = config.freshnessWindowMs ?? 15000;
+
+  if (!session.agentSessionId) {
+    const inferredSessionId = inferAntigravitySessionId(session, {
+      homeDir,
+      now,
+      freshnessWindowMs,
+      state: rootState,
+    });
+    if (inferredSessionId) {
+      session.agentSessionId = inferredSessionId;
+    }
+  }
 
   const seededSet = new Set(session.seededRoots ?? []);
   const targets = buildScanTargets(session, config, { homeDir, platform });
